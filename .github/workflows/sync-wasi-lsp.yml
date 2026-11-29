@@ -1,0 +1,144 @@
+name: Sync and release WASI LSP
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish a patch even when wasi-lsp already contains upstream main
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-wasi-lsp
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'ShaulLavo/tsrs' && github.ref == 'refs/heads/wasi-lsp'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: wasi-lsp
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare with upstream and prepare release
+        id: sync
+        env:
+          FORCE: ${{ inputs.force || false }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags https://github.com/oxc-project/tsrs.git refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          git merge-base --is-ancestor origin/main "$upstream" || {
+            echo 'Fork main must be an ancestor of upstream main.' >&2
+            exit 1
+          }
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+
+          latest=$(git tag --list 'wasi-lsp-v0.1.*' --sort=-version:refname |
+            awk '/^wasi-lsp-v0\.1\.(0|[1-9][0-9]*)$/ && !seen++ { print }')
+          test -n "$latest"
+          published=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.draft == false) | .tag_name')
+          if ! grep -Fxq "$latest" <<< "$published"; then
+            # A run can finish the git push and stop during the release upload.
+            test "$(git rev-parse "$latest^{commit}")" = "$(git rev-parse HEAD)" || {
+              echo "Unpublished tag $latest is not at the wasi-lsp tip." >&2
+              exit 1
+            }
+            echo "tag=$latest" >> "$GITHUB_OUTPUT"
+            echo "Resuming release $latest."
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$upstream" HEAD && [[ "$FORCE" != true ]]; then
+            echo 'wasi-lsp already contains upstream main.'
+            exit 0
+          fi
+
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            merge --no-edit "$upstream"
+
+          # A new upstream workflow must be disabled on the fork before it can land.
+          added_workflows=$(git diff --diff-filter=A --no-renames --name-only origin/wasi-lsp HEAD -- \
+            ':(glob).github/workflows/*.yml' ':(glob).github/workflows/*.yaml')
+          if [[ -n "$added_workflows" ]]; then
+            printf 'New upstream workflow files need a fork policy update:\n%s\n' "$added_workflows" >&2
+            exit 1
+          fi
+
+          echo "tag=wasi-lsp-v0.1.$(( ${latest##*.} + 1 ))" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: steps.sync.outputs.tag != ''
+        with:
+          node-version-file: .node-version
+
+      - name: Install Rust WASI target
+        if: steps.sync.outputs.tag != ''
+        run: rustup target add wasm32-wasip1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.sync.outputs.tag != ''
+        with:
+          key: wasm32-wasip1
+
+      - name: Install Binaryen 133
+        if: steps.sync.outputs.tag != ''
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/binaryen.tgz" \
+            https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz
+          echo "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  $RUNNER_TEMP/binaryen.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/binaryen.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_133/bin" >> "$GITHUB_PATH"
+
+      - name: Build and smoke-test the release assets
+        if: steps.sync.outputs.tag != ''
+        working-directory: tools/wasi-lsp
+        run: |
+          node build.ts --out dist/tsrs-lsp.wasm
+          timeout 60s node test/wasi-smoke.ts dist/tsrs-lsp.wasm
+          cd dist
+          sha256sum -c tsrs-lsp.wasm.sha256
+
+      - name: Push branches and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: ${{ steps.sync.outputs.upstream }}
+          TAG: ${{ steps.sync.outputs.tag }}
+        run: |
+          push() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --atomic origin "$@"
+          }
+          if [[ -z "$TAG" ]]; then
+            if [[ "$UPSTREAM" != "$(git rev-parse origin/main)" ]]; then
+              push "$UPSTREAM:refs/heads/main"
+            fi
+            exit 0
+          fi
+
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git tag "$TAG"
+            push "$UPSTREAM:refs/heads/main" HEAD:refs/heads/wasi-lsp "refs/tags/$TAG"
+          fi
+
+          version=${TAG#wasi-lsp-v}
+          build=$(git rev-parse HEAD)
+          source=$(git merge-base HEAD "$UPSTREAM")
+          if ! gh release view "$TAG" --json isDraft --jq .isDraft | grep -Fxq true; then
+            gh release create "$TAG" --verify-tag --draft \
+              --title "tsrs-lsp.wasm $version" \
+              --notes "Single-threaded WASI Preview 1 language server, built from $build with upstream $source. Run the command with no arguments and speak LSP over stdin and stdout."
+          fi
+          gh release upload "$TAG" --clobber tools/wasi-lsp/dist/tsrs-lsp.wasm tools/wasi-lsp/dist/tsrs-lsp.wasm.sha256
+          gh release edit "$TAG" --draft=false --latest
