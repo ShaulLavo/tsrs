@@ -1,7 +1,7 @@
 # tsrs-lsp for Waffle
 
 tsrs's language server as one single-threaded `wasm32-wasip1` command (`crates/tsrs_lsp_wasi`), with TypeScript's
-`lib.*.d.ts` files embedded, packaged as a [Waffle](https://github.com/ShaulLavo/waffle) program.
+`lib.*.d.ts` files embedded, packaged as a [Waffle](https://github.com/waffle-computer/kernel) program.
 
 ## Build and test
 
