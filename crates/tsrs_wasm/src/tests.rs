@@ -69,6 +69,7 @@ fn json_reply_matches_the_api_encoder() {
         Box::new(std::io::sink()),
     )));
     let result = tsrs_execute::execute::command_line(
+        &tsrs_compiler::Context::default(),
         sys,
         vec!["a.ts".into(), "--noEmit".into(), "--unknownOption".into()],
     );
@@ -155,8 +156,12 @@ fn emit_through_the_host_matches_native() {
         cwd: root.clone(),
         start: std::time::Instant::now(),
     }));
-    let native_status =
-        tsrs_execute::execute::command_line(native, vec!["-p".into(), ".".into()]).status as i32;
+    let native_status = tsrs_execute::execute::command_line(
+        &tsrs_compiler::Context::default(),
+        native,
+        vec!["-p".into(), ".".into()],
+    )
+    .status as i32;
     let (status, _, stdout) = run_captured(&root, 0, &["-p", "."]);
     let listing: Vec<_> = std::fs::read_dir(dir.join("out"))
         .map_or_default(|r| r.map(|e| e.unwrap().file_name()).collect());
@@ -195,12 +200,12 @@ fn host_write_error_reaches_ts5033() {
     host::test_host::FAIL_WRITES
         .lock()
         .unwrap()
-        .push(("/p/out".to_string(), "Permission denied (os error 13)".to_string()));
+        .push(("/p/out".to_string(), "mkdir /p/out: permission denied".to_string()));
     let (status, _, stdout) =
         run_captured("/p", 0, &["a.ts", "--outDir", "out", "--pretty", "false"]);
     assert_eq!(
         stdout,
-        "error TS5033: Could not write file '/p/out/a.js': Permission denied (os error 13).\n"
+        "error TS5033: Could not write file '/p/out/a.js': mkdir /p/out: permission denied.\n"
     );
     assert_eq!(status, 2);
 }

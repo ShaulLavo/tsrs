@@ -65,7 +65,7 @@ An upgrade is a pull request of its own:
 
 ## Source checks
 
-`tools/lint/source.mjs` (CI: the `lint` job; after Bun's `test/internal/source-lints/`) checks five things
+`tools/lint/source.mjs` (CI: the `lint` job; after Bun's `test/internal/source-lints/`) checks six things
 clippy cannot express:
 
 - **`unsafe impl Send` / `Sync`.** `tools/lint/send_sync.tsv` lists all of them (31 on 2026-10-10). Adding or removing
@@ -94,6 +94,9 @@ clippy cannot express:
   crate's test target has `harness = false`), and `#[test]`, `#[cfg(test)]` or `cfg!(test)` in `src` fail: with
   `test = false` a unit test would never run. tsrs_wasm is exempt; it is cdylib only, so no integration test can
   link it.
+- **Referenced-project content mappers.** A crate outside `tsrs_compiler` that uses `use_source_of_project_reference`
+  must open content mappers through `tsrs_compiler::new_content_mapper_projects` instead of constructing a
+  single-config `ProjectSpec` directly (issue #1429).
 
 The other source checks cover `crates/*/src` and `tasks/*/src`. Test files and generated files are not scanned.
 
@@ -167,7 +170,7 @@ In place:
 | --- | --- | --- |
 | Fat LTO, one codegen unit, PGO for release binaries | `notes/perf-pgo.md`: -13.5% instructions with PGO; fat LTO alone about -2% | oxc, Rolldown, swc (fat); Ruff (fat, PGO); Turborepo, rust-analyzer (thin) |
 | ThinLTO for the PGO instrumented build, through RUSTFLAGS so Cargo's profile and symbol metadata stay identical to the final fat-LTO build | `notes/perf-pgo.md`, 2026-10-10: recording build -37.5%, paired PGO comparison pipeline -18.5%; matching metadata and test outcomes, no consistent runtime regression observed | Charlie Marsh's PGO training-build experiment |
-| BOLT on top of PGO for the Linux release binaries (`.github/scripts/bolt.sh`, gates run on the BOLT-optimized binaries) | `notes/perf-build-level.md`: -2.7% / -3.2% / -1.0% wall at 1 / 4 / 8 checkers on the 38k-file codebase, -3.4 to -4.0% on vscode; instruction-cache misses -20% | rustc (its Linux toolchain builds), CPython (`--enable-bolt`) |
+| BOLT on top of PGO for the Linux release binaries (`.github/scripts/bolt.sh`, gates run on the BOLT-optimized glibc binaries) | `notes/perf-build-level.md`: -2.7% / -3.2% / -1.0% wall at 1 / 4 / 8 checkers on the 38k-file codebase, -3.4 to -4.0% on vscode; instruction-cache misses -20%. PGO and BOLT on musl: `notes/perf-musl-pgo-bolt.md` | rustc (its Linux toolchain builds), CPython (`--enable-bolt`) |
 | mimalloc as the global allocator | `notes/perf-build-level.md`: mimalloc v3 beats mimalloc v2, jemalloc and glibc by 3-14% wall; `notes/perf-mimalloc-safe.md` | oxc, Rolldown, Turborepo, Bun |
 | Leak arenas, one per thread; exact frees of provably dead objects | PORTING.md "Memory model", `notes/mem-recycle.md` | oxc and Bun (arenas with no `Drop`) |
 | 32-bit handles with a niche (`Option<P<T>>` is 4 bytes) | `notes/mem-pointer-compression.md`: -14 to -15% peak memory, +6.5% instructions | oxc and Ruff (`NonMax`/`NonZero` u32 ids), Bun (`StoreRef`) |
@@ -179,7 +182,7 @@ In place:
 | Fx-hashed ordered watcher event batches | `notes/data-structure-redesigns.md`: two reversed-order five-pair batches on public vscode paths reduce watcher instructions by 1.7–1.8%, preserving callback order; wall time and RSS are mixed | existing core OrderedMap/indexmap |
 | Lazy members, line maps and rare-field tails | `notes/lazy-members.md`, `notes/mem-lazy.md` | |
 | `#[cold]` slow-path splits | `notes/perf-parse.md` changes 6 to 8: parse instructions 16.66 G -> 15.07 G | oxc, Bun |
-| Instruction counts and peak memory, with advisory CodSpeed reports | `bench/README.md` "Regression flag": single-threaded tsrs repeats to about 0.001% (instructions) and under 0.4% (peak RSS); local tools remain available, while `.github/workflows/benchmark.yml` gates measurements through Clef, builds release artifacts once, and shards CodSpeed CPU simulation and default-checker peak memory alongside PR comparisons. Cross-compiler reports require manual dispatch and remain in workflow artifacts without opening update PRs. Its Graviton walltime jobs are disabled by default after exhausting the included monthly Macro Runner minutes; set the repository variable `CODSPEED_WALLTIME_ENABLED=true` to re-enable them. The saved `.yml.bak` regression workflows remain disabled | CodSpeed in oxc, Rolldown, Ruff, Biome, swc (simulated counts); Ruff's PR memory report |
+| Instruction counts and peak memory, with advisory Seabed reports | `bench/README.md` "Regression flag": single-threaded tsrs repeats to about 0.001% (instructions) and under 0.4% (peak RSS); local tools remain available, while `.github/workflows/benchmark.yml` gates measurements through Clef, builds release artifacts once, and shards Seabed instruction counts and estimated cycles alongside PR comparisons. Cross-compiler reports require manual dispatch and remain in workflow artifacts without opening update PRs. The saved `.yml.bak` regression workflows remain disabled | Seabed in oxc; CodSpeed in Rolldown, Ruff, Biome, swc (simulated counts); Ruff's PR memory report |
 | Generated-code freshness check | `tools/gen-check.sh` (run locally) re-runs the eight generators and fails on a diff; it found two hand edits the generators no longer reproduced | oxc, Ruff, rust-analyzer |
 | Unused-dependency checks in CI | `.github/workflows/autofix.yml` runs cargo-shear, updates the lock file after fixes, and rejects pending fixes in merge groups | oxc, Rolldown, Ruff, rust-analyzer |
 | Debug assertions and overflow checks in CI's optimized `ci` profile | Workspace tests, conformance, regressions, determinism and ThreadSanitizer run with them. On an arm64 macOS host, the conformance gate took 77.1 s against 60.2 s without them and regressions 6.9 s against 5.2 s, with identical result lists | oxc (`[profile.coverage]`) |

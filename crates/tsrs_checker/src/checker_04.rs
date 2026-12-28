@@ -1665,16 +1665,16 @@ impl Checker {
             return cached_type;
         }
         let start_invocation_count = self.flow_invocation_count;
+        let taint_around = self.flow_memo.begin_expression(node);
         let t = self.check_expression_ex(node, CheckMode::TypeOnly);
         // If control flow analysis was required to determine the type, it is worth caching.
-        if self.flow_invocation_count != start_invocation_count {
+        let is_cached = self.flow_invocation_count != start_invocation_count;
+        self.taint_unfinished_members();
+        self.flow_memo.end_expression(taint_around, node, is_cached);
+        if is_cached {
             let previous =
                 self.flow_type_cache.get_or_insert_with(FxHashMap::default).insert(node, t);
-            if previous.is_some() {
-                // A nested evaluation of this node cached it first, so a cached type changed: memo answers that read
-                // this cache no longer describe it.
-                self.flow_memo.type_cache_epoch = self.flow_memo.next_serial();
-            }
+            self.note_replaced_type(previous, t);
         }
         t
     }
@@ -1990,7 +1990,7 @@ impl Checker {
             let save_flow_loop_stack = std::mem::take(&mut self.flow_loop_stack);
             let save_flow_type_cache = self.take_flow_type_cache();
             let t = self.check_expression_ex(node, check_mode);
-            links.resolved_type.set(Some(t));
+            self.remember_type(&links.resolved_type, t);
             self.restore_flow_type_cache(save_flow_type_cache);
             self.flow_loop_stack = save_flow_loop_stack;
         }
@@ -2010,7 +2010,8 @@ impl Checker {
         let any_type = self.any_type;
         self.push_contextual_type(node, Some(any_type), false /*isCache*/);
         let t = self.check_expression_ex(node, CheckMode::SkipContextSensitive);
-        self.context_free_types.insert(node, t);
+        let previous = self.context_free_types.insert(node, t);
+        self.note_replaced_type(previous, t);
         self.pop_contextual_type();
         t
     }
@@ -3098,12 +3099,10 @@ impl Checker {
         }
         let specifier = args[0];
         if self.compiler_options.rewrite_relative_import_extensions.is_true()
+            && !self.compiler_options.disable_dynamic_import_extension_rewriting.is_true()
             && !is_string_literal_like(specifier)
         {
-            self.check_external_emit_helpers(
-                node,
-                ExternalEmitHelpers::RewriteRelativeImportExtension,
-            );
+            self.check_dynamic_import_extension_rewriting(node);
         }
         let specifier_type = self.check_expression_cached(specifier);
         let mut options_type: Option<P<Type>> = None;
@@ -3189,6 +3188,19 @@ impl Checker {
         self.create_promise_return_type(node, any_type)
     }
 
+    // checker.go:8541
+    fn check_dynamic_import_extension_rewriting(&mut self, node: P<Node>) {
+        let rewrites =
+            self.program.as_module_specifier_generation_host().content_mapper_extension_rewrites();
+        for rewrite in &rewrites {
+            if !rewrite.runtime && rewrite.source != rewrite.target {
+                self.error(Some(node), &diagnostics::NON_LITERAL_IMPORT_PATHS_CANNOT_BE_REWRITTEN_WHEN_A_CONTENT_MAPPER_USES_BOTH_INCLUDE_AND_AN_OUTPUT_EXTENSIONS_MAPPING_SET_DISABLE_DYNAMIC_IMPORT_EXTENSION_REWRITING_TO_DISABLE_REWRITING_OF_NON_LITERAL_IMPORT_PATHS, &[]);
+                return;
+            }
+        }
+        self.check_external_emit_helpers(node, ExternalEmitHelpers::RewriteRelativeImportExtension);
+    }
+
     /**
      * Syntactically and semantically checks a call or new expression.
      * @param node The call/new expression to be checked.
@@ -3197,14 +3209,12 @@ impl Checker {
     // checker.go:8496
     fn check_call_expression(&mut self, node: P<Node>, check_mode: CheckMode) -> P<Type> {
         if self.compiler_options.rewrite_relative_import_extensions.is_true()
+            && !self.compiler_options.disable_dynamic_import_extension_rewriting.is_true()
             && is_in_js_file(node)
             && is_require_call(node, false /*requireStringLiteralLikeArgument*/)
             && !is_string_literal_like(node.arguments()[0])
         {
-            self.check_external_emit_helpers(
-                node,
-                ExternalEmitHelpers::RewriteRelativeImportExtension,
-            );
+            self.check_dynamic_import_extension_rewriting(node);
         }
         self.check_grammar_type_arguments(node, node.type_argument_list());
         let signature =
@@ -3357,11 +3367,17 @@ impl Checker {
         let cached = links.resolved_signature.get();
         if let Some(cached) = cached {
             if cached != self.resolving_signature && candidates_out_array.is_none() {
+                if cached == self.any_signature && self.flow_memo.untyped_iife_parameters != 0 {
+                    // `any_signature` is a temporary placeholder while typing an IIFE's parameters (flow memo).
+                    self.flow_memo.taint(0);
+                }
                 return cached;
             }
             if cached == self.resolving_signature {
                 // Re-entered while this call is resolved: the inner answer may not be the final one (flow memo).
                 self.flow_memo.taint(0);
+                self.shared_track.events |= 1; // sharedresults.rs
+                self.note_call_reentry(node);
             }
         }
         let save_resolution_start = self.resolution_start;
@@ -3375,7 +3391,14 @@ impl Checker {
             self.resolution_start = self.type_resolutions.len();
         }
         links.resolved_signature.set(Some(self.resolving_signature));
+        let track = self.shared_results != crate::sharedresults::SharedResultsMode::Off;
+        if track {
+            self.shared_results_call_enter(node);
+        }
         let mut result = self.resolve_signature(node, candidates_out_array, check_mode);
+        if track {
+            self.shared_results_call_exit();
+        }
         self.resolution_start = save_resolution_start;
         // When CheckMode.SkipGenericFunctions is set we use resolvingSignature to indicate that call
         // resolution should be deferred.

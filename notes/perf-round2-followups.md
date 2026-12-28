@@ -46,7 +46,7 @@ is type-checked, CI runs on pull requests, and the workspace is at 0.11.0. The i
 
 - **The 32 GiB reservation outside macOS and GitHub runners: verified.** main ran in a Linux x86-64 dev sandbox
   (gVisor-style microVM, `ulimit -v` unlimited, overcommit 1): check, emit and incremental all work. It still needs
-  a 47-bit address space and no `ulimit -v` below 32 GiB.
+  a 47-bit address space (68-100 GiB on Linux arm64, #1134) and no `ulimit -v` below 32 GiB.
 - **x86-64 cost of compression: 0-1.5% wall, once both builds have huge pages** (notes/linux-x86-round.md). The
   earlier figures (`--release` +6.6% wall, `dist` +4.4% with four checkers and +2.3% with one, Intel Xeon 8259CL)
   compared a compressed build whose arena had silently lost its transparent huge pages (the 32 GiB reservation never
@@ -122,8 +122,8 @@ is type-checked, CI runs on pull requests, and the workspace is at 0.11.0. The i
 
 ## Round 3, union and inference work (#100, landed; notes/perf-union-inference.md)
 
-- **Union front cache** (`TSRS_UNION_CACHE`, crates/tsrs_checker/src/unioncache.rs; on by default and off under
-  Go-compatible history, `--checkerAssignment go`; its shadow mode is in docs/DEBUGGING.md). It is a direct-mapped table in front of `getUnionType` for calls without an origin. It stores
+- **Union front cache** (`TSRS_UNION_CACHE`, crates/tsrs_checker/src/unioncache.rs; on by default, and since
+  2026-12-26 under Go-compatible history too, notes/perf-union-cache-default.md; its shadow mode is in docs/DEBUGGING.md). It is a direct-mapped table in front of `getUnionType` for calls without an origin. It stores
   a call only if that call created nothing but the union it returns, instantiated nothing, took no state-dependent
   reduction and did not return `errorType`.
   - Instructions: -0.5% to -1.1% on four corpora, with 1, 4 and 8 checkers.
@@ -275,7 +275,19 @@ or a changed constraint before revisiting the approach.
   such a memo could skip is 1.3% of one checker's check time on the 38k-file codebase, 2.2% on vscode and 0.3-0.4% on
   webpack and xstate, which fails the 1.5%-on-two-corpora bar. Those figures are upper bounds that ignore the memo's
   own cost. The census's ~8% for repeated inferences is mostly checking the argument expressions, which has to run
-  at every call site.
+  at every call site. Re-measured 2026-12-07 because a census of every config of the 400 most-starred TypeScript
+  repositories put repeats at 52% of `inferTypeArguments` calls and 21-46% of the check on some configs (elysia,
+  paseo, teable, t3code's evals). Those figures price every repeat at its key's mean, and the first call of a key
+  (which does the real work: i18next's `TFunctionReturn`, elysia's nested `use` chain) is far more expensive than
+  the repeats. Timing the inference itself (the split patch above, per call, minus argument checking and nested
+  calls), single-threaded on an m8g.4xlarge: repeats were 0.1% (elysia), 0.9% (paseo), 2.8% (opencode), 3.1%
+  (teable), 3.4% (vscode, NemoClaw), 3.7% (rea) and 9.5% (t3code evals, nearly all under an outer inference
+  context) of the check; the calls a memo could take (no outer context, a fresh context, no context-sensitive
+  argument, nothing created) 0.1-2.7%, and under `--fast`, where the walk memo below already takes the long walks,
+  at most 2.1%. That includes about 0.4 µs a call of the patch's own timing, and a memo also pays for its key on
+  every call. Not exact either: like the walk memo it can skip lazily created member symbols, and a call that
+  instantiates moves the TS2589 counters. Not built; the long repeated walks inside these calls are what pays, and
+  the inference walk memo now takes them in every mode (notes/perf-heavy-files-infer-memo.md, "On in every mode").
 - A larger union front cache (2^12 slots or more; notes/perf-union-inference.md): 0.03% fewer instructions, but about
   2 MiB of RSS per checker.
 - A full unit-property index for relations to union targets: would skip at most 0.2% (big) / 0.1% (vscode) of failed
@@ -408,7 +420,8 @@ or a changed constraint before revisiting the approach.
   instructions; the 128-id groups save the same at 64 and more at 4-16 for no instructions, and the sparse form is
   removed.
 - A symbol-table position index in 8/16 bits (change 6 of notes/mem-checker-heap.md): -1.4% to -1.5% peak for +0.39%
-  instructions, above the 0.3% bar.
+  instructions, above the 0.3% bar. Superseded: notes/mem-symbol-table-index.md landed 16-bit positions with fewer
+  instructions; its 8-bit variant was dropped.
 - Pre-faulting whole arena chunks on Linux (notes/linux-perf.md): peak RSS +1.2-2.2 GiB (+16% to +36%) and no wall
   gain (the faults it removes were ~25 K 2 MiB faults); with THP off it removes two thirds of the faults, but sys time
   still goes up.

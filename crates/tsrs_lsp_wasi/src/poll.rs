@@ -98,3 +98,13 @@ pub fn stdin_ready(timeout: Option<Duration>) -> bool {
     errno != 0
         || events[..ready.min(events.len())].iter().any(|event| event.userdata == STDIN_USERDATA)
 }
+
+/// Poll the same descriptor the protocol reader consumes. Going through
+/// Stdin::read would hide bytes in a second buffer from poll_oneoff.
+pub struct Stdin;
+
+impl std::io::Read for Stdin {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        Ok(rustix::io::read(std::io::stdin(), bytes)?)
+    }
+}

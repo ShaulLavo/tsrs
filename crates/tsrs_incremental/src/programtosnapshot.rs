@@ -47,6 +47,7 @@ pub fn program_to_snapshot(
     if to.snapshot.can_use_incremental_state() {
         to.reuse_from_old_program();
         to.compute_program_file_changes();
+        to.handle_global_file_order_change();
         to.handle_file_delete();
         to.handle_global_scope_change();
         to.handle_pending_emit();
@@ -89,6 +90,38 @@ fn for_each_deleted_file(
         }
         true
     });
+}
+
+// programtosnapshot.go:225
+pub fn global_file_order_changed(old_snapshot: &Snapshot, new_snapshot: &Snapshot) -> bool {
+    // tsrs-only: the same program order has the same files affecting the global scope in the same order, the answer
+    // below; a watch cycle that keeps the file list skips the file info lookups.
+    if old_snapshot.file_order == new_snapshot.file_order {
+        return false;
+    }
+    let is_shared_global = |path: &Path| {
+        let old_info = old_snapshot.file_infos.load(path);
+        let new_info = new_snapshot.file_infos.load(path);
+        old_info.is_some_and(|info| info.affects_global_scope)
+            && new_info.is_some_and(|info| info.affects_global_scope)
+    };
+    let mut old_index = 0;
+    for path in &new_snapshot.file_order {
+        if !is_shared_global(path) {
+            continue;
+        }
+        while old_index < old_snapshot.file_order.len()
+            && !is_shared_global(&old_snapshot.file_order[old_index])
+        {
+            old_index += 1;
+        }
+        if old_index == old_snapshot.file_order.len() || old_snapshot.file_order[old_index] != *path
+        {
+            return true;
+        }
+        old_index += 1;
+    }
+    false
 }
 
 impl ToProgramSnapshot {
@@ -355,14 +388,17 @@ impl ToProgramSnapshot {
                     (0..files.len()).filter(|&i| !keeps_references(files[i])).collect();
                 let looked_up_files: Vec<P<SourceFile>> =
                     looked_up.iter().map(|&i| files[i]).collect();
-                let batched =
-                    self.program.for_each_checker_group(&looked_up_files, |checker, j, file| {
+                let batched = self.program.for_each_checker_group(
+                    &tsrs_compiler::Context::default(),
+                    &looked_up_files,
+                    |checker, j, file| {
                         let _ = checker_references[looked_up[j]].set(checker_references_of(
                             file,
                             checker,
                             &ambient_module_files_by_checker,
                         ));
-                    });
+                    },
+                );
                 let checker_references: Vec<Option<CheckerReferences>> = checker_references
                     .into_iter()
                     .map(|r| if batched { r.into_inner() } else { None })
@@ -496,6 +532,21 @@ impl ToProgramSnapshot {
             } else if !self.program.skip_type_checking(file, true) {
                 self.snapshot.semantic_diagnostics_per_file.delete(file.path());
             }
+        }
+    }
+
+    // programtosnapshot.go:214
+    fn handle_global_file_order_change(&self) {
+        let Some(old_program) = self.old_program else {
+            return;
+        };
+        if !global_file_order_changed(&old_program.snapshot, &self.snapshot) {
+            return;
+        }
+        for &file in self.program.get_source_files() {
+            self.snapshot.add_file_to_change_set(file.path().clone());
+            self.snapshot.semantic_diagnostics_per_file.delete(file.path());
+            self.snapshot.emit_diagnostics_per_file.delete(file.path());
         }
     }
 
@@ -778,11 +829,12 @@ fn referenced_files_of(
         // An old set whose shared part has the same paths, minus the same file, is equal when the own parts are: both
         // own parts leave out the rest of the shared paths. Comparing the shared parts once per pair of sets instead
         // of once per file matters when every file shares several hundred ambient module files.
-        let same_shared = old.shared().is_some_and(|(old_shared, old_skip)| {
-            old_skip == file_is_ambient.then(|| file.path())
-                && shared_ambient_paths.same(old_shared, ambient_paths)
+        let old_own = old.split_parts().and_then(|(old_own, old_shared, old_skip)| {
+            (old_skip == file_is_ambient.then(|| file.path())
+                && shared_ambient_paths.same(old_shared, ambient_paths))
+            .then_some(old_own)
         });
-        let equal = if same_shared {
+        let equal = if let Some(old_own) = old_own {
             let mut own: Vec<&Path> = import_files
                 .iter()
                 .chain(&augmentation_files)
@@ -792,7 +844,7 @@ fn referenced_files_of(
                 .collect();
             own.sort_unstable();
             own.dedup();
-            own.len() == old.own().len() && own.iter().all(|p| old.own().has(p))
+            own.len() == old_own.len() && own.iter().all(|p| old_own.has(p))
         } else {
             references_equal(
                 program,

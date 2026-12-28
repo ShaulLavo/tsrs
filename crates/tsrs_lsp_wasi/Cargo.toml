@@ -15,6 +15,9 @@ tsrs_core.workspace = true
 tsrs_vfs.workspace = true
 tsrs_lsp.workspace = true
 
+[target.'cfg(target_os = "wasi")'.dependencies]
+rustix.workspace = true
+
 [[bin]]
 name = "tsrs-lsp"
 path = "src/main.rs"

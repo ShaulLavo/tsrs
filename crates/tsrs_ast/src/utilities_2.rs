@@ -160,21 +160,6 @@ pub fn is_dotted_name(node: P<Node>) -> bool {
     }
 }
 
-pub fn has_same_property_access_name(node1: P<Node>, node2: P<Node>) -> bool {
-    if node1.kind() == Kind::Identifier && node2.kind() == Kind::Identifier {
-        return node1.text() == node2.text();
-    } else if node1.kind() == Kind::PropertyAccessExpression
-        && node2.kind() == Kind::PropertyAccessExpression
-    {
-        return node1.name().unwrap().text() == node2.name().unwrap().text()
-            && has_same_property_access_name(
-                node1.expression().unwrap(),
-                node2.expression().unwrap(),
-            );
-    }
-    false
-}
-
 pub fn is_ambient_module(node: P<Node>) -> bool {
     is_module_declaration(node)
         && (node.name().unwrap().kind() == Kind::StringLiteral
@@ -398,15 +383,18 @@ pub fn get_this_container(
     }
 }
 
+#[inline]
 pub fn get_immediately_invoked_function_expression(func: P<Node>) -> Option<P<Node>> {
     if is_function_expression_or_arrow_function(func) {
         let mut prev = func;
-        let mut parent = func.parent().unwrap();
+        let mut parent = func.parent()?;
         while is_parenthesized_expression(parent) {
             prev = parent;
-            parent = parent.parent().unwrap();
+            parent = parent.parent()?;
         }
-        if is_call_expression(parent) && parent.expression() == Some(prev) {
+        if parent.data_tag() == NodeDataTag::CallExpression
+            && parent.payload::<CallExpression>().expression == prev
+        {
             return Some(parent);
         }
     }
@@ -731,8 +719,6 @@ fn is_part_of_type_expression_with_type_arguments(node: P<Node>) -> bool {
     is_heritage_clause(parent)
         && (!is_class_like(parent.parent().unwrap())
             || parent.as_heritage_clause().token == Kind::ImplementsKeyword)
-        || is_jsdoc_implements_tag(parent)
-        || is_jsdoc_augments_tag(parent)
 }
 
 pub fn is_jsdoc_link_like(node: P<Node>) -> bool {
@@ -1428,7 +1414,15 @@ pub fn is_parse_tree_node(node: P<Node>) -> bool {
 
 // Returns a token if position is in [start-of-leading-trivia, end), includes JSDoc only if requested
 pub fn get_node_at_position(file: P<SourceFile>, position: u32, include_jsdoc: bool) -> P<Node> {
-    let mut current = file.as_node();
+    get_node_at_position_in(file, file.as_node(), position, include_jsdoc)
+}
+
+fn get_node_at_position_in(
+    file: P<SourceFile>,
+    mut current: P<Node>,
+    position: u32,
+    include_jsdoc: bool,
+) -> P<Node> {
     loop {
         let mut child: Option<P<Node>> = None;
         if include_jsdoc
@@ -1463,24 +1457,60 @@ fn node_contains_position(node: P<Node>, position: u32) -> bool {
         && (position < end || position == end && node.kind() == Kind::EndOfFile)
 }
 
-// Go scans for the first 'i' or 'r' and compares; the first "import" or "require" at or after `start` is the
-// same position, found here with two substring searches (the "require" search stops where "import" was found).
-fn find_import_or_require(text: &str, start: u32) -> Option<(u32, u32)> {
+/// tsrs-only: `get_node_at_position` for ascending positions. Go searches the statements from the first one for every
+/// position, which is quadratic in a large `CommonJS` file; this skips the ones that end before the position for good.
+struct AscendingNodeFinder {
+    file: P<SourceFile>,
+    include_jsdoc: bool,
+    // The leading statements that end at or before the last position, so contain neither it nor a later one.
+    passed: usize,
+}
+
+impl AscendingNodeFinder {
+    fn find(&mut self, position: u32) -> P<Node> {
+        let root = self.file.as_node();
+        // The search starts at the source file's own JSDoc, as at every other node.
+        if self.include_jsdoc
+            && root
+                .jsdoc(Some(self.file.get()))
+                .iter()
+                .any(|&jsdoc| node_contains_position(jsdoc, position))
+        {
+            return get_node_at_position(self.file, position, self.include_jsdoc);
+        }
+        let statements = self.file.statements().nodes();
+        self.passed += statements[self.passed..]
+            .iter()
+            .take_while(|node| node.end().source_offset().is_none_or(|end| end <= position))
+            .count();
+        let child = statements[self.passed..]
+            .iter()
+            .copied()
+            .chain(std::iter::once(self.file.end_of_file_token))
+            .find(|&node| node_contains_position(node, position));
+        child.map_or(root, |child| {
+            get_node_at_position_in(self.file, child, position, self.include_jsdoc)
+        })
+    }
+}
+
+/// The position of every "import" and "require" in `text`, ascending. Go's `findImportOrRequire` scans for the next 'i'
+/// or 'r' and compares; the two words cannot overlap, so merging one substring search for each finds the same positions
+/// in one pass per word.
+fn import_or_require_positions(text: &str) -> impl Iterator<Item = u32> + '_ {
     static IMPORT: LazyLock<memchr::memmem::Finder<'static>> =
         LazyLock::new(|| memchr::memmem::Finder::new("import"));
     static REQUIRE: LazyLock<memchr::memmem::Finder<'static>> =
         LazyLock::new(|| memchr::memmem::Finder::new("require"));
-    let bytes = text.as_bytes();
-    let index = (start as usize).min(bytes.len());
-    let import = IMPORT.find(&bytes[index..]).map(|i| index + i);
-    let require_end = match import {
-        Some(i) => (i + "require".len()).min(bytes.len()),
-        None => bytes.len(),
-    };
-    if let Some(i) = REQUIRE.find(&bytes[index..require_end]) {
-        return Some(((index + i) as u32, 7));
-    }
-    import.map(|i| (i as u32, 6))
+    let mut imports = IMPORT.find_iter(text.as_bytes()).peekable();
+    let mut requires = REQUIRE.find_iter(text.as_bytes()).peekable();
+    std::iter::from_fn(move || {
+        let import_is_next = match (imports.peek(), requires.peek()) {
+            (Some(import), Some(require)) => import < require,
+            (import, _) => import.is_some(),
+        };
+        if import_is_next { imports.next() } else { requires.next() }.map(|i| i as u32)
+    })
 }
 
 pub fn for_each_dynamic_import_or_require_call(
@@ -1490,13 +1520,13 @@ pub fn for_each_dynamic_import_or_require_call(
     mut cb: impl FnMut(P<Node>, P<Node>) -> bool,
 ) -> bool {
     let is_java_script_file = is_in_js_file(file.as_node());
-    let mut next = find_import_or_require(file.text(), 0);
-    while let Some((last_index, size)) = next {
-        let node = get_node_at_position(
-            file,
-            last_index,
-            is_java_script_file && include_type_space_imports,
-        );
+    let mut finder = AscendingNodeFinder {
+        file,
+        include_jsdoc: is_java_script_file && include_type_space_imports,
+        passed: 0,
+    };
+    for position in import_or_require_positions(file.text()) {
+        let node = finder.find(position);
         if (is_java_script_file && is_require_call(node, require_string_literal_like_argument))
             || (is_import_call(node)
                 && !node.arguments().is_empty()
@@ -1512,8 +1542,6 @@ pub fn for_each_dynamic_import_or_require_call(
         {
             return true;
         }
-        // skip past import/require
-        next = find_import_or_require(file.text(), last_index + size);
     }
     false
 }

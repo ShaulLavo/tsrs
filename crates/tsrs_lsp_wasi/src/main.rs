@@ -21,8 +21,12 @@ fn main() -> std::process::ExitCode {
     let input_ready: Option<tsrs_lsp::InputReadyFunc> = Some(Box::new(poll::stdin_ready));
     #[cfg(not(target_os = "wasi"))]
     let input_ready = None;
+    #[cfg(target_os = "wasi")]
+    let stdin = poll::Stdin;
+    #[cfg(not(target_os = "wasi"))]
+    let stdin = std::io::stdin();
     let server = tsrs_lsp::new_server(tsrs_lsp::ServerOptions {
-        in_: tsrs_lsp::to_reader(std::io::stdin()),
+        in_: tsrs_lsp::to_reader(stdin),
         out: tsrs_lsp::to_writer(std::io::stdout()),
         err: Box::new(std::io::stderr()),
         cwd,

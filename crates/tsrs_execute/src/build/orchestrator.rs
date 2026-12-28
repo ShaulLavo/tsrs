@@ -1,8 +1,8 @@
 // Port of execute/build/orchestrator.go, including watch mode (`tsc -b --watch`: `Watch` / `DoCycle`).
 //
-// Like Go, the build tasks run on `--builders` threads (default 4, 1 with --singleThreaded; `rangeTasks`) that take
-// projects from ScheduleOrder() by an atomic index and block on their upstream tasks' `done` signals, while the
-// calling thread
+// Like Go, the build tasks run on `--builders` threads (default 4, 1 with --singleThreaded; `rangeTasks`; tsrs-only:
+// `--fast` picks the default from the machine) that take projects from ScheduleOrder() by an atomic index and block
+// on their upstream tasks' `done` signals, while the calling thread
 // (Go: a reporter goroutine) waits on each task's `built` signal in Order() and prints its buffered output. The
 // signals are Mutex + Condvar stand-ins for Go's closed channels (buildtask.rs closeSignal). Each task's state is
 // Mutex/atomic; the shared host caches are Mutex-guarded.
@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use tsrs_ast::{Diagnostic, SourceFile, new_compiler_diagnostic};
-use tsrs_compiler::CompilerHost;
+use tsrs_ast::{Diagnostic, new_compiler_diagnostic};
+use tsrs_compiler::{CompilerHost, Context};
 use tsrs_core::P;
 use tsrs_core::collections::Set;
 use tsrs_core::tspath::{self, ComparePathsOptions, Path};
@@ -29,6 +29,13 @@ use crate::tsc::{
     create_diagnostic_reporter_with_writer, create_report_error_summary,
 };
 use crate::watchmanager::{self, DirWatchSet, WatchManager};
+
+// tsrs-only (`CheckerBudget`): the checker threads per core that the projects of a `-b --fast` build may have at once.
+// Small projects never reach it: the default builders times a small project's checkers is the core count. With 24
+// projects of 250 files (7 checkers each) on 8 cores it builds 2 at a time instead of 8: 3% more wall time than without
+// it, and 30% less peak memory than Go's 4 x 4 instead of 53% more. On 16 cores, -13% wall time for +4% peak memory
+// against Go's 4 x 4, instead of -17% for +48% (notes/perf-build-fast-defaults.md).
+const FAST_BUILD_CHECKERS_PER_CORE: i64 = 2;
 
 pub struct Options {
     pub sys: &'static dyn System,
@@ -136,6 +143,47 @@ pub struct Orchestrator {
     wanted_watch_dirs: Mutex<FxHashSet<Path>>,
     // tsrs-only (`cached_realpath`): the real paths of the build info's files, kept across cycles.
     realpaths: Mutex<FxHashMap<String, String>>,
+    // tsrs-only (`reserve_checkers`): decided at the first build, after the API has set `api_mode`.
+    checker_budget: OnceLock<Option<CheckerBudget>>,
+}
+
+/// tsrs-only: how many checker threads the projects being built may have at once, under `-b --fast` with neither
+/// `--builders` nor `--checkers`. A builder reserves its project's checkers before compiling it and returns them when
+/// the project is done. Small projects never wait: the default builders times a small project's checkers is the core
+/// count. A graph of large projects, each of which gets the checkers a single program would
+/// (checkerpool.rs `fast_build_checkers`), builds fewer of them at once instead of putting a machine-sized pool on every
+/// builder. The budget only decides when a project starts; its checker count, and so its output, comes from its size.
+struct CheckerBudget {
+    parallelism: i64,
+    free: Mutex<usize>,
+    returned: std::sync::Condvar,
+    capacity: usize,
+}
+
+/// Checkers reserved from a `CheckerBudget`, returned on drop (also when the build unwinds).
+pub(crate) struct CheckerReservation<'a> {
+    budget: &'a CheckerBudget,
+    checkers: usize,
+}
+
+impl CheckerBudget {
+    fn reserve(&self, checkers: usize) -> CheckerReservation<'_> {
+        let checkers = checkers.clamp(1, self.capacity);
+        let mut free = self.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *free < checkers {
+            free = self.returned.wait(free).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *free -= checkers;
+        CheckerReservation { budget: self, checkers }
+    }
+}
+
+impl Drop for CheckerReservation<'_> {
+    fn drop(&mut self) {
+        *self.budget.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner) +=
+            self.checkers;
+        self.budget.returned.notify_all();
+    }
 }
 
 impl Orchestrator {
@@ -172,11 +220,14 @@ impl Orchestrator {
         self.schedule_order.lock().unwrap().clone()
     }
 
-    // orchestrator.go:131
-    pub fn compute_schedule_order(&self, order: &[String]) -> Vec<String> {
+    // orchestrator.go:127. Empty when ctx is cancelled (Go returns nil).
+    pub fn compute_schedule_order(&self, ctx: &Context, order: &[String]) -> Vec<String> {
         let mut entries: Vec<(String, usize)> = Vec::with_capacity(order.len());
         let mut depths: FxHashMap<P<BuildTask>, usize> = FxHashMap::default();
         for config in order {
+            if ctx.is_canceled() {
+                return Vec::new();
+            }
             let task = self.get_task(&self.to_path(config));
             let mut depth = 0;
             depth = task.up_stream.lock().unwrap().iter().fold(depth, |mut depth, upstream| {
@@ -188,6 +239,9 @@ impl Orchestrator {
             entries.push((config.clone(), depth));
         }
         entries.sort_by_key(|e| e.1);
+        if ctx.is_canceled() {
+            return Vec::new();
+        }
         entries.into_iter().map(|e| e.0).collect()
     }
 
@@ -202,13 +256,17 @@ impl Orchestrator {
         }
     }
 
-    // orchestrator.go:179
+    // orchestrator.go:185
     fn create_build_tasks(
         &self,
+        ctx: &Context,
         old_tasks: Option<&FxHashMap<Path, P<BuildTask>>>,
         configs: &[String],
     ) {
         for config in configs {
+            if ctx.is_canceled() {
+                return;
+            }
             let path = self.to_path(config);
             let mut task = None;
             let mut build_info = None;
@@ -235,14 +293,19 @@ impl Orchestrator {
                 self.host().get_resolved_project_reference(config, path);
             task.up_stream.lock().unwrap().clear();
             if let Some(resolved) = task.resolved_opt() {
-                self.create_build_tasks(old_tasks, resolved.resolved_project_reference_paths());
+                self.create_build_tasks(
+                    ctx,
+                    old_tasks,
+                    resolved.resolved_project_reference_paths(),
+                );
             }
         }
     }
 
-    // orchestrator.go:213
+    // orchestrator.go:227
     fn setup_build_task(
         &self,
+        ctx: &Context,
         config_name: &str,
         down_stream: Option<P<BuildTask>>,
         in_circular_context: bool,
@@ -250,6 +313,9 @@ impl Orchestrator {
         analyzing: &mut Set<Path>,
         circularity_stack: &mut Vec<String>,
     ) -> Option<P<BuildTask>> {
+        if ctx.is_canceled() {
+            return None;
+        }
         let path = self.to_path(config_name);
         let task = self.get_task(&path);
         if !completed.has(&path) {
@@ -268,7 +334,11 @@ impl Orchestrator {
                 for (index, sub_reference) in
                     resolved.resolved_project_reference_paths().iter().enumerate()
                 {
+                    if ctx.is_canceled() {
+                        return None;
+                    }
                     let upstream = self.setup_build_task(
+                        ctx,
                         sub_reference,
                         Some(task),
                         in_circular_context || resolved.project_references()[index].circular,
@@ -298,40 +368,28 @@ impl Orchestrator {
         Some(task)
     }
 
-    // orchestrator.go:265
-    fn generate_graph(&self) {
-        self.generate_graph_with(None);
+    // orchestrator.go:284 GenerateGraph(ctx, nil)
+    fn generate_graph(&self, ctx: &Context) {
+        self.generate_graph_with(ctx, None);
     }
 
-    // orchestrator.go:252 GenerateGraphReusingOldTasks
-    fn generate_graph_reusing_old_tasks(&self) {
+    // orchestrator.go:276 GenerateGraphReusingOldTasks
+    fn generate_graph_reusing_old_tasks(&self, ctx: &Context) {
         let old = std::mem::take(&mut *self.tasks.lock().unwrap());
         self.order.lock().unwrap().clear();
         self.errors.lock().unwrap().clear();
-        self.generate_graph_with(Some(&old));
+        self.generate_graph_with(ctx, Some(&old));
     }
 
-    fn generate_graph_with(&self, old_tasks: Option<&FxHashMap<Path, P<BuildTask>>>) {
-        let projects = self.opts.command.resolved_project_paths().to_vec();
-        // Parse all config files (Go: in parallel)
-        self.create_build_tasks(old_tasks, &projects);
-
-        // Generate the graph
-        let mut completed = Set::default();
-        let mut analyzing = Set::default();
-        let mut circularity_stack = Vec::new();
-        for project in &projects {
-            self.setup_build_task(
-                project,
-                None,
-                false,
-                &mut completed,
-                &mut analyzing,
-                &mut circularity_stack,
-            );
-        }
-        let order = self.order.lock().unwrap().clone();
-        *self.schedule_order.lock().unwrap() = self.compute_schedule_order(&order);
+    // orchestrator.go:284
+    fn generate_graph_with(
+        &self,
+        ctx: &Context,
+        old_tasks: Option<&FxHashMap<Path, P<BuildTask>>>,
+    ) {
+        self.graph_generated.store(false, Ordering::SeqCst);
+        self.generate_graph_worker(ctx, old_tasks);
+        // Go's deferred cleanup.
         if let Some(old_tasks) = old_tasks {
             // Each old task is closed on its own; the order does not matter.
             #[expect(
@@ -345,18 +403,73 @@ impl Orchestrator {
                 old_task.close_content_mapper_project();
             }
         }
-        self.graph_generated.store(true, Ordering::SeqCst);
+        if ctx.is_canceled() {
+            // A partial graph must not be reused or built on a subsequent request.
+            let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "closes each task's content mapper project; no output depends on the order"
+            )]
+            for task in tasks.values() {
+                task.close_content_mapper_project();
+            }
+            self.order.lock().unwrap().clear();
+            self.schedule_order.lock().unwrap().clear();
+            self.errors.lock().unwrap().clear();
+            self.graph_generated.store(false, Ordering::SeqCst);
+        }
     }
 
-    // orchestrator.go:337
-    fn recheck_all_projects(&'static self, project: &str) {
-        if !self.graph_generated.load(Ordering::SeqCst) {
+    fn generate_graph_worker(
+        &self,
+        ctx: &Context,
+        old_tasks: Option<&FxHashMap<Path, P<BuildTask>>>,
+    ) {
+        if ctx.is_canceled() {
+            return;
+        }
+        let projects = self.opts.command.resolved_project_paths().to_vec();
+        // Parse all config files (Go: in parallel)
+        self.create_build_tasks(ctx, old_tasks, &projects);
+        if ctx.is_canceled() {
+            return;
+        }
+
+        // Generate the graph
+        let mut completed = Set::default();
+        let mut analyzing = Set::default();
+        let mut circularity_stack = Vec::new();
+        for project in &projects {
+            if ctx.is_canceled() {
+                return;
+            }
+            self.setup_build_task(
+                ctx,
+                project,
+                None,
+                false,
+                &mut completed,
+                &mut analyzing,
+                &mut circularity_stack,
+            );
+        }
+        let order = self.order.lock().unwrap().clone();
+        *self.schedule_order.lock().unwrap() = self.compute_schedule_order(ctx, &order);
+        self.graph_generated.store(!ctx.is_canceled(), Ordering::SeqCst);
+    }
+
+    // orchestrator.go:396
+    fn recheck_all_projects(&'static self, ctx: &Context, project: &str) {
+        if !self.graph_generated.load(Ordering::SeqCst) || ctx.is_canceled() {
             return;
         }
         let Some(order) = self.get_build_order_for(project) else {
             return;
         };
         for config in &order {
+            if ctx.is_canceled() {
+                break;
+            }
             let path = self.to_path(config);
             let task = self.get_task(&path);
             task.reset_status();
@@ -376,17 +489,18 @@ impl Orchestrator {
     }
 
     // tsc -b entrypoint
-    // orchestrator.go:295
-    pub(crate) fn start(&'static self) -> CommandLineResult {
+    // orchestrator.go:340
+    pub(crate) fn start(&'static self, ctx: &Context) -> CommandLineResult {
         if self.frees_built_programs() {
             // The declaration and JSON files every project shares go to regions of their own (`host::get_source_file`),
             // bound there, so that freeing a project's program does not take their binder data with it.
             tsrs_compiler::bind_in_file_regions();
         }
-        let status = self.start_worker("", false /*onlyReferences*/).status();
+        let status = self.start_worker(ctx, "", false /*onlyReferences*/).status();
         // Under the test harness a watch session returns after the first build; the harness drives the cycles.
         let watcher = (self.opts.command.compiler_options.watch.is_true()
-            && self.opts.testing.is_some())
+            && self.opts.testing.is_some()
+            && !ctx.is_canceled())
         .then(|| Box::new(OrchestratorWatcher(self)) as Box<dyn tsc::Watcher>);
         CommandLineResult { status, watcher }
     }
@@ -424,25 +538,35 @@ impl Orchestrator {
     // handle, rechecked (statuses, configs, mtimes, caches) on every call; unchanged tasks are reused.
     pub fn build_for_api(
         &'static self,
+        ctx: &Context,
         project: &str,
         only_references: bool,
     ) -> OrchestratorResult {
         {
             let _region = self.enter_api_region();
-            self.recheck_all_projects(project);
+            self.recheck_all_projects(ctx, project);
         }
-        self.start_worker(project, only_references)
+        self.start_worker(ctx, project, only_references)
     }
 
-    // orchestrator.go:354-414 `Clean` / `CleanReferences` entrypoints for the API.
+    // orchestrator.go:415-493 `Clean` / `CleanReferences` entrypoints for the API.
     pub fn clean_for_api(
         &'static self,
+        ctx: &Context,
         project: &str,
         only_references: bool,
     ) -> OrchestratorResult {
+        let cancelled =
+            || OrchestratorResult { status: Some(ExitStatus::Cancelled), ..Default::default() };
+        if ctx.is_canceled() {
+            return cancelled();
+        }
         let _region = self.enter_api_region();
         if !self.graph_generated.load(Ordering::SeqCst) {
-            self.generate_graph();
+            self.generate_graph(ctx);
+        }
+        if ctx.is_canceled() {
+            return cancelled();
         }
         let errors = self.errors.lock().unwrap().clone();
         if !errors.is_empty() {
@@ -469,6 +593,9 @@ impl Orchestrator {
         let report_diagnostic = self.create_diagnostic_reporter(None);
         let mut files_to_delete = Vec::new();
         for config in &order {
+            if ctx.is_canceled() {
+                break;
+            }
             let task = self.get_task(&self.to_path(config));
             let Some(resolved) = task.resolved_opt() else {
                 let diagnostic =
@@ -486,7 +613,12 @@ impl Orchestrator {
                 .chain([resolved.get_build_info_file_name()]);
             let mut deleted = false;
             for output_file in outputs {
+                // Go stops at the next output once ctx is cancelled (its build info call returns at once then).
+                if ctx.is_canceled() {
+                    break;
+                }
                 deleted = self.clean_project_output_for_api(
+                    ctx,
                     &output_file,
                     &inputs,
                     dry,
@@ -502,13 +634,18 @@ impl Orchestrator {
         if !files_to_delete.is_empty() {
             result.files_to_delete = Some(files_to_delete);
         }
-        result.report_with_files_to_delete(self, dry);
+        if ctx.is_canceled() {
+            result.status = Some(ExitStatus::Cancelled);
+        } else {
+            result.report_with_files_to_delete(self, dry);
+        }
         result
     }
 
-    // orchestrator.go:452
+    // orchestrator.go:530
     fn clean_project_output_for_api(
         &self,
+        ctx: &Context,
         output_file: &str,
         inputs: &Set<Path>,
         dry: bool,
@@ -520,7 +657,7 @@ impl Orchestrator {
         // next recheck (Go's checks go through mtimes and do not populate that entry).
         let sys_fs = self.opts.sys.fs();
         let fs: &dyn tsrs_vfs::FS = &*sys_fs;
-        if output_file.is_empty() || inputs.has(&self.to_path(output_file)) {
+        if ctx.is_canceled() || output_file.is_empty() || inputs.has(&self.to_path(output_file)) {
             return false;
         }
         // Go caches the answer (cachedvfs) and `Clean` never clears it, so a file deleted by an earlier clean is
@@ -531,7 +668,7 @@ impl Orchestrator {
             .unwrap()
             .entry(output_file.to_string())
             .or_insert_with(|| fs.file_exists(output_file));
-        if !exists {
+        if !exists || ctx.is_canceled() {
             return false;
         }
         files_to_delete.push(output_file.to_string());
@@ -545,10 +682,20 @@ impl Orchestrator {
         true
     }
 
-    // orchestrator.go:311
-    fn start_worker(&'static self, project: &str, only_references: bool) -> OrchestratorResult {
+    // orchestrator.go:356
+    fn start_worker(
+        &'static self,
+        ctx: &Context,
+        project: &str,
+        only_references: bool,
+    ) -> OrchestratorResult {
+        let cancelled =
+            || OrchestratorResult { status: Some(ExitStatus::Cancelled), ..Default::default() };
+        if ctx.is_canceled() {
+            return cancelled();
+        }
         let content_mapper_host =
-            tsc::new_content_mapper_host(self.opts.sys, &self.opts.command.compiler_options);
+            tsc::new_content_mapper_host(ctx, self.opts.sys, &self.opts.command.compiler_options);
         self.content_mapper_host.lock().unwrap().clone_from(&content_mapper_host);
         // Go defers the host's Close unless this is a watch session under test. Outside tests a watch session runs its
         // cycles in `watch` below, so the host closes when the session ends; the harness runs the cycles after this
@@ -567,10 +714,13 @@ impl Orchestrator {
         {
             let _region = self.enter_api_region();
             if self.graph_generated.load(Ordering::SeqCst) {
-                self.generate_graph_reusing_old_tasks();
+                self.generate_graph_reusing_old_tasks(ctx);
             } else {
-                self.generate_graph();
+                self.generate_graph(ctx);
             }
+        }
+        if ctx.is_canceled() {
+            return cancelled();
         }
         let Some(mut order) = self.get_build_order_for(project) else {
             return OrchestratorResult {
@@ -603,9 +753,13 @@ impl Orchestrator {
         }
         // tsrs-only (`queue_files_changed_since`): when the first build started.
         let build_started = std::time::SystemTime::now();
-        let result = self.build_or_clean_order(&order);
-        if watch {
-            self.watch(build_started);
+        // tsrs-only: a watch session reports its first build in `watch`, once the watches are started.
+        let mut result = self.build_or_clean_order(ctx, &order, !watch);
+        if watch && !ctx.is_canceled() {
+            self.watch(ctx, build_started, &mut result);
+        }
+        if ctx.is_canceled() {
+            result.status = Some(ExitStatus::Cancelled);
         }
         result
     }
@@ -650,8 +804,19 @@ impl Orchestrator {
         Some(order)
     }
 
-    // orchestrator.go:798
-    fn build_or_clean_order(&'static self, order: &[String]) -> OrchestratorResult {
+    // orchestrator.go:960 (`report`: tsrs-only, see `watch`)
+    fn build_or_clean_order(
+        &'static self,
+        ctx: &Context,
+        order: &[String],
+        report: bool,
+    ) -> OrchestratorResult {
+        if ctx.is_canceled() {
+            return OrchestratorResult {
+                status: Some(ExitStatus::Cancelled),
+                ..Default::default()
+            };
+        }
         let build_options = &self.opts.command.build_options;
         if !build_options.clean.is_true() && build_options.verbose.is_true() {
             let mut project_list = String::new();
@@ -673,12 +838,12 @@ impl Orchestrator {
             for config in order {
                 let path = self.to_path(config);
                 let task = self.get_task(&path);
-                self.build_or_clean_project(task, &path);
+                self.build_or_clean_project(ctx, task, &path);
             }
             for config in order {
                 let path = self.to_path(config);
                 let task = self.get_task(&path);
-                task.report(self, &path, &mut build_result);
+                self.report_task(ctx, task, &path, &mut build_result);
             }
         } else if tsrs_core::NO_THREADS && self.errors.lock().unwrap().is_empty() {
             // No threads (wasm32-wasip1): the API branch's order, without its region: build every project on the
@@ -687,27 +852,33 @@ impl Orchestrator {
             for config in order {
                 let path = self.to_path(config);
                 let task = self.get_task(&path);
-                self.build_or_clean_project(task, &path);
+                self.build_or_clean_project(ctx, task, &path);
             }
             for config in order {
                 let path = self.to_path(config);
                 let task = self.get_task(&path);
-                task.report(self, &path, &mut build_result);
+                self.report_task(ctx, task, &path, &mut build_result);
             }
         } else if self.errors.lock().unwrap().is_empty() {
             build_result.statistics.projects = order.len();
             let schedule_order = if order.len() == self.order.lock().unwrap().len() {
                 self.schedule_order()
             } else {
-                self.compute_schedule_order(order)
+                self.compute_schedule_order(ctx, order)
             };
+            if ctx.is_canceled() {
+                build_result.status = Some(ExitStatus::Cancelled);
+                return build_result;
+            }
+            // A cancellation releases the builders waiting on upstream tasks (`BuildTask::wait_on_upstream`).
+            let wake_waiters = ctx.after_func(move || self.wake_task_signals());
             // Builders pick up selected projects in dependency-depth order; reporting preserves the selected build order.
             // (Go: a reporter goroutine; here the calling thread, while rangeTasks runs the builders on their own threads).
             let mut aborted_report = false;
             std::thread::scope(|scope| {
                 let builders = scope.spawn(|| {
                     self.range_tasks(&schedule_order, &|path, task| {
-                        self.build_or_clean_project(task, path);
+                        self.build_or_clean_project(ctx, task, path);
                     });
                 });
                 for config in order {
@@ -717,12 +888,13 @@ impl Orchestrator {
                         aborted_report = true;
                         break;
                     }
-                    task.report(self, &path, &mut build_result);
+                    self.report_task(ctx, task, &path, &mut build_result);
                 }
                 if let Err(panic) = builders.join() {
                     std::panic::resume_unwind(panic);
                 }
             });
+            wake_waiters.stop();
             assert!(!aborted_report, "build aborted");
         } else {
             // Circularity errors prevent any project from being built
@@ -733,12 +905,44 @@ impl Orchestrator {
             }
             build_result.errors = Some(self.errors.lock().unwrap().clone());
         }
-        build_result.report(self);
+        if ctx.is_canceled() {
+            build_result.status = Some(ExitStatus::Cancelled);
+        } else if report {
+            build_result.report(self);
+        }
         build_result
     }
 
-    /// How many projects build at once (`rangeTasks`): `--builders`, default 4, one with `--singleThreaded`.
-    pub(crate) fn builder_count(&self) -> usize {
+    // orchestrator.go:995: a built task is reported unless ctx is cancelled, when its result is dropped instead.
+    fn report_task(
+        &self,
+        ctx: &Context,
+        task: P<BuildTask>,
+        path: &Path,
+        build_result: &mut OrchestratorResult,
+    ) {
+        if ctx.is_canceled() {
+            *task.result.lock().unwrap() = None;
+        } else {
+            task.report(self, path, build_result);
+        }
+    }
+
+    /// tsrs-only: whether this build sizes its builders, each project's checkers and the `CheckerBudget` from the
+    /// machine: `--fast` without `--builders`, `--checkers` or `--singleThreaded`, outside the API. Giving either count
+    /// turns all three off, so the other keeps Go's 4 and no budget applies.
+    pub(crate) fn fast_build_sizing(&self) -> bool {
+        let options = &self.opts.command;
+        tsrs_core::fast::enabled()
+            && !self.api_mode.load(Ordering::SeqCst)
+            && !options.compiler_options.single_threaded.is_true()
+            && options.compiler_options.checkers.is_none()
+            && options.build_options.builders.is_none()
+    }
+
+    /// How many projects build at once (`rangeTasks`): `--builders`, default 4 (`fast_build_sizing`: from the
+    /// machine, `checkerpool::fast_build_builders`), one with `--singleThreaded`.
+    pub fn builder_count(&self) -> usize {
         if self.api_mode.load(Ordering::SeqCst) {
             // API builds: one task region is entered at a time. Concurrent tasks could each wait to enter the
             // other's region (`arena::enter_owner` for lazily filled data of a shared source file), so the API
@@ -746,9 +950,45 @@ impl Orchestrator {
             1
         } else if self.opts.command.compiler_options.single_threaded.is_true() {
             1
+        } else if let Some(builders) = self.opts.command.build_options.builders {
+            builders as usize
+        } else if self.fast_build_sizing() {
+            let parallelism =
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            tsrs_compiler::checkerpool::fast_build_builders(parallelism as i64) as usize
         } else {
-            self.opts.command.build_options.builders.map_or(4, |builders| builders as usize)
+            4
         }
+    }
+
+    /// tsrs-only (`CheckerBudget`): waits until the checkers `project` will get fit in the build's budget, if it has one,
+    /// and reserves them. `root_files` stands in for its type-checked files, which are known only once its program is.
+    pub(crate) fn reserve_checkers(
+        &self,
+        project: &tsrs_core::CompilerOptions,
+        root_files: usize,
+    ) -> Option<CheckerReservation<'_>> {
+        let budget = self
+            .checker_budget
+            .get_or_init(|| {
+                self.fast_build_sizing().then(|| {
+                    let parallelism = std::thread::available_parallelism()
+                        .map_or(1, std::num::NonZero::get)
+                        as i64;
+                    let capacity = (FAST_BUILD_CHECKERS_PER_CORE * parallelism) as usize;
+                    CheckerBudget {
+                        parallelism,
+                        free: Mutex::new(capacity),
+                        returned: std::sync::Condvar::new(),
+                        capacity,
+                    }
+                })
+            })
+            .as_ref()?;
+        let checkers = project.checkers.unwrap_or_else(|| {
+            tsrs_compiler::checkerpool::fast_build_checkers(budget.parallelism, root_files as i64)
+        });
+        Some(budget.reserve(checkers.max(1) as usize))
     }
 
     // orchestrator.go:925
@@ -799,6 +1039,17 @@ impl Orchestrator {
         });
     }
 
+    // Wakes the builders waiting on an upstream task's `done` (they check the context and the abort flag).
+    fn wake_task_signals(&self) {
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "wakes every waiter; the order does not matter"
+        )]
+        for task in self.tasks.lock().unwrap().values() {
+            task.done.wake();
+        }
+    }
+
     // A builder panicked: release every waiter so the panic surfaces instead of a hang.
     fn abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
@@ -812,8 +1063,8 @@ impl Orchestrator {
         }
     }
 
-    // orchestrator.go:888
-    fn build_or_clean_project(&'static self, task: P<BuildTask>, path: &Path) {
+    // orchestrator.go:1061
+    fn build_or_clean_project(&'static self, ctx: &Context, task: P<BuildTask>, path: &Path) {
         let builder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         *task.result.lock().unwrap() = Some(TaskResult::new(builder));
         let report_status = self.create_builder_status_reporter(Some(task));
@@ -825,9 +1076,9 @@ impl Orchestrator {
             result.diagnostic_reporter = Some(diagnostic_reporter);
         }
         if self.opts.command.build_options.clean.is_true() {
-            task.clean_project(self, path);
+            task.clean_project(ctx, self, path);
         } else {
-            task.get().build_project(self, path);
+            task.get().build_project(ctx, self, path);
             if self.opts.testing.is_none() && self.frees_built_programs() {
                 // The error summary outlives the program; replace file references with lightweight copies so the
                 // program's loader regions can be dropped without invalidating the retained diagnostics.
@@ -871,8 +1122,13 @@ impl Orchestrator {
         tspath::get_normalized_absolute_path(file_name, build_info_dir)
     }
 
-    // orchestrator.go:473 Watch
-    fn watch(&'static self, build_started: std::time::SystemTime) {
+    // orchestrator.go:555 Watch
+    fn watch(
+        &'static self,
+        ctx: &Context,
+        build_started: std::time::SystemTime,
+        first_build: &mut OrchestratorResult,
+    ) {
         {
             let mut state = self.wm.lock();
             if self.opts.testing.is_none() {
@@ -894,113 +1150,25 @@ impl Orchestrator {
         }
         if self.opts.testing.is_none() {
             self.queue_files_changed_since(build_started);
+        }
+        // tsrs-only: Go reports the first build before `Watch` starts the watches (`buildOrCleanOrder`), so a file
+        // saved as soon as "Watching for file changes." is printed can be missed; here it would also be queued by
+        // `queue_files_changed_since`, and its event, which arrives ~12 ms later on macOS, would run a second cycle.
+        // As in `--watch` (watcher.go `doBuild`), the status line comes once the watches are started, after any
+        // error starting them.
+        first_build.report(self);
+        if self.opts.testing.is_none() {
             self.freer.after_cycle();
         }
         self.start_signature_job();
         if self.opts.testing.is_none() {
-            self.wm.run_loop(|| {
-                self.do_cycle();
+            self.wm.run_loop(ctx, |ctx| {
+                self.do_cycle(ctx);
                 self.freer.after_cycle();
             });
+            // The session ended (ctx was cancelled).
+            self.stop_signature_job();
         }
-    }
-
-    // tsrs-only: an update event for a parsed file whose modification time is still the one it was read at changes
-    // nothing (as in watcher.rs `drop_unchanged_file_events`): chmod, and the event of a save that the first cycle
-    // already took from `queue_files_changed_since` (a save just after the first report: the queued cycle read it,
-    // and its event, which arrives ~12 ms later, ran a second cycle). The cache is shared by every task, so its time
-    // only says that some task read the file then: the event is dropped only when every task that has the file has
-    // the version the cache holds (`read_by_every_task`).
-    fn drop_unchanged_file_events(
-        &self,
-        changed_paths: &mut FxHashMap<String, tsrs_fswatch::EventKind>,
-    ) {
-        let Some(cache) = &self.host().watch_source_files else {
-            return;
-        };
-        if changed_paths.is_empty() {
-            return;
-        }
-        // A rename in case only keeps the modification time, and the cache can hold both spellings: keep its events.
-        let paths: FxHashSet<Path> = changed_paths.keys().map(|p| self.to_path(p)).collect();
-        if paths.len() != changed_paths.len() {
-            return;
-        }
-        // The cache keys files by their parse options, so a file can have a version for each.
-        let versions: FxHashMap<String, Vec<(P<SourceFile>, Option<std::time::SystemTime>)>> = {
-            let cache = cache.lock().unwrap();
-            let mut versions: FxHashMap<String, Vec<_>> = FxHashMap::default();
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "builds a map; the order of each file's versions does not matter"
-            )]
-            for (opts, &(file, mod_time)) in cache.iter() {
-                if changed_paths.contains_key(&opts.file_name) {
-                    versions.entry(opts.file_name.clone()).or_default().push((file, mod_time));
-                }
-            }
-            versions
-        };
-        if versions.is_empty() {
-            return;
-        }
-        let order = self.order.lock().unwrap().clone();
-        let tasks: Vec<P<BuildTask>> =
-            order.iter().map(|config| self.get_task(&self.to_path(config))).collect();
-        let before = changed_paths.len();
-        changed_paths.retain(|path, kind| {
-            *kind != tsrs_fswatch::EventKind::UPDATE
-                || versions
-                    .get(path)
-                    .is_none_or(|versions| !self.read_by_every_task(path, versions, &tasks))
-        });
-        if changed_paths.len() != before {
-            self.wm.debug(|| {
-                format!(
-                    "[watch] ignoring {} event(s) for files unchanged since they were read\n",
-                    before - changed_paths.len()
-                )
-            });
-        }
-    }
-
-    // Whether every task that has `file_name` has one of `versions`, the cache's, all read at the file's current
-    // modification time. A task without a program in memory is up to date with what its build info lists: it must not
-    // list the file.
-    fn read_by_every_task(
-        &self,
-        file_name: &str,
-        versions: &[(P<SourceFile>, Option<std::time::SystemTime>)],
-        tasks: &[P<BuildTask>],
-    ) -> bool {
-        let mod_time = self.opts.sys.fs().stat(file_name).and_then(|s| s.mod_time());
-        if mod_time.is_none() || versions.iter().any(|&(_, read)| read != mod_time) {
-            return false;
-        }
-        let path = self.to_path(file_name);
-        tasks.iter().all(|task| match task.watch_program() {
-            Some(program) => program
-                .get_source_file_by_path(&path)
-                .is_none_or(|file| versions.iter().any(|&(version, _)| version == file)),
-            None => !self.task_may_have_input(task, &path),
-        })
-    }
-
-    // Whether `path` is a root file of the task or a file its build info lists; true when the task has neither.
-    fn task_may_have_input(&self, task: &BuildTask, path: &Path) -> bool {
-        let Some(resolved) = task.resolved_opt() else {
-            return true;
-        };
-        if resolved.file_names().iter().any(|file| self.to_path(file) == *path) {
-            return true;
-        }
-        let Some((build_info_path, build_info)) = task.build_info_snapshot() else {
-            return true;
-        };
-        let build_info_dir = tspath::get_directory_path(build_info_path.as_str());
-        build_info.file_names.iter().any(|file_name| {
-            self.to_path(&self.resolve_build_info_file_name(file_name, &build_info_dir)) == *path
-        })
     }
 
     // tsrs-only: the watches start after the first build, so a file saved while that build ran (after it was read)
@@ -1070,25 +1238,33 @@ impl Orchestrator {
         }
     }
 
-    // orchestrator.go:816 DoCycle
-    fn do_cycle(&'static self) {
+    // orchestrator.go:894 DoCycle
+    fn do_cycle(&'static self, ctx: &Context) {
         let mut state = self.wm.lock();
-        let (mut changed_paths, overflow) = self.wm.drain_events();
+        if ctx.is_canceled() {
+            return;
+        }
+        let (changed_paths, overflow) = self.wm.drain_events();
         // tsrs-only: whatever the cached file system holds predates the events (`get_watch_source_file` reuses a file
         // whose modification time it finds unchanged).
         self.host().cached_fs.clear_cache();
-        self.drop_unchanged_file_events(&mut changed_paths);
         if changed_paths.is_empty() && !overflow {
             self.wm.debug(|| "[watch] DoCycle: no events, skipping\n".to_string());
             return;
         }
+        let changed_files: FxHashSet<Path> =
+            changed_paths.keys().map(|p| self.to_path(p)).collect();
+        self.host().reread_watch_source_files(&changed_files, overflow);
         self.stop_signature_job();
-        self.build_changes(&mut state, &changed_paths, overflow);
-        self.start_signature_job();
+        self.build_changes(ctx, &mut state, &changed_paths, overflow);
+        if !ctx.is_canceled() {
+            self.start_signature_job();
+        }
     }
 
     fn build_changes(
         &'static self,
+        ctx: &Context,
         state: &mut watchmanager::WatchState,
         changed_paths: &FxHashMap<String, tsrs_fswatch::EventKind>,
         overflow: bool,
@@ -1104,6 +1280,7 @@ impl Orchestrator {
                 let task = self.get_task(&path);
                 task.reset_config(self, &path);
                 task.set_watch_changes(None);
+                task.forget_unbuilt_watch_changes();
                 task.built.reset();
                 task.done.reset();
             }
@@ -1128,10 +1305,16 @@ impl Orchestrator {
             ));
         }
         if needs_config_update {
-            self.generate_graph_reusing_old_tasks();
+            self.generate_graph_reusing_old_tasks(ctx);
+        }
+        if ctx.is_canceled() {
+            return;
         }
         let order = self.order.lock().unwrap().clone();
-        self.build_or_clean_order(&order);
+        self.build_or_clean_order(ctx, &order, true);
+        if ctx.is_canceled() {
+            return;
+        }
         self.update_watch();
         self.reconcile(state);
         self.reset_caches();
@@ -1200,7 +1383,7 @@ impl Orchestrator {
             return;
         };
         let mut live: rustc_hash::FxHashSet<usize> =
-            cache.lock().unwrap().values().map(|(f, _)| f.addr()).collect();
+            cache.lock().unwrap().values().map(|(f, _, _)| f.addr()).collect();
         let tasks: Vec<P<BuildTask>> = self.tasks.lock().unwrap().values().copied().collect();
         for task in tasks {
             task.add_live_watch_files(&mut live);
@@ -1224,7 +1407,7 @@ impl Orchestrator {
             let path = self.to_path(config);
             let task = self.get_task(&path);
             task.built_program.store(false, std::sync::atomic::Ordering::SeqCst);
-            task.set_watch_changes(None);
+            task.defer_watch_changes();
             if self.task_config_changed(&task, &normalized_paths) {
                 task.reset_config(self, &path);
                 *needs_config_update = true;
@@ -1256,7 +1439,10 @@ impl Orchestrator {
             if resolved.file_names() != new_config.file_names() {
                 self.host().resolved_references.store(path, Some(new_config));
                 *task.resolved.lock().unwrap() = Some(new_config);
+                // The program the task built last has the old file list: its next build, in this cycle or (when the
+                // task is up to date, as when the new file is no newer than the outputs) a later one, is a full one.
                 task.set_watch_changes(None);
+                task.forget_unbuilt_watch_changes();
                 task.reset_status();
                 *needs_update = true;
             }
@@ -1273,8 +1459,11 @@ impl Orchestrator {
                 && WatchManager::is_path_under_watch(state, p, &self.compare_paths_options)
                 && self.directory_change_matters(p)
         }) {
+            // The directory can change what a module resolves to (a package moved into a node_modules): each task's
+            // next build is a full one, whether it builds in this cycle or, up to date now, in a later one.
             for config in &order {
                 let task = self.get_task(&self.to_path(config));
+                task.forget_unbuilt_watch_changes();
                 task.reset_status();
                 task.built.reset();
                 task.done.reset();
@@ -1617,8 +1806,8 @@ impl Orchestrator {
 struct OrchestratorWatcher(&'static Orchestrator);
 
 impl tsc::Watcher for OrchestratorWatcher {
-    fn do_cycle(&mut self) {
-        self.0.do_cycle();
+    fn do_cycle(&mut self, ctx: &Context) {
+        self.0.do_cycle(ctx);
     }
 }
 
@@ -1704,7 +1893,7 @@ pub unsafe fn free_api_orchestrator(o: &'static Orchestrator) {
 
 // orchestrator.go:921
 pub fn new_orchestrator(opts: Options) -> &'static Orchestrator {
-    // Several projects build at once; each project's pool keeps Go's checker count.
+    // Several projects build at once: no pool sizes itself for the whole machine (the build task sizes each project's).
     tsrs_compiler::use_go_default_checker_count();
     let sys = opts.sys;
     let compare_paths_options = ComparePathsOptions {
@@ -1745,6 +1934,7 @@ pub fn new_orchestrator(opts: Options) -> &'static Orchestrator {
         schedule_order: Mutex::new(Vec::new()),
         wanted_watch_dirs: Mutex::new(FxHashSet::default()),
         realpaths: Mutex::new(FxHashMap::default()),
+        checker_budget: OnceLock::new(),
         regions: Mutex::new(Vec::new()),
         api_mode: AtomicBool::new(false),
         api_clean_exists: Mutex::new(FxHashMap::default()),
@@ -1769,6 +1959,7 @@ pub fn new_orchestrator(opts: Options) -> &'static Orchestrator {
         resolved_references: ParseCache::default(),
         m_times: std::sync::RwLock::new(Arc::default()),
         watch_source_files: watch.then(|| Mutex::new(FxHashMap::default())),
+        watch_writes: Mutex::new(FxHashMap::default()),
         watch_file_regions: crate::watchmem::FileRegions::default(),
     }));
     let _ = h.orchestrator.set(orchestrator);
