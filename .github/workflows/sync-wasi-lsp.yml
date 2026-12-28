@@ -33,6 +33,7 @@ jobs:
 
       - name: Compare with upstream and prepare release
         id: sync
+        shell: bash
         env:
           FORCE: ${{ inputs.force || false }}
           GH_TOKEN: ${{ github.token }}
@@ -45,11 +46,22 @@ jobs:
           }
           echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
 
+          patch='^wasi-lsp-v0[.]1[.](0|[1-9][0-9]*)$'
           latest=$(git tag --list 'wasi-lsp-v0.1.*' --sort=-version:refname |
-            awk '/^wasi-lsp-v0\.1\.(0|[1-9][0-9]*)$/ && !seen++ { print }')
+            awk -v pattern="$patch" '$0 ~ pattern && !seen++ { print }')
           test -n "$latest"
-          published=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.draft == false) | .tag_name')
-          if ! grep -Fxq "$latest" <<< "$published"; then
+
+          # main can lag when upstream changes workflows. Check the last release's source too.
+          release=$(gh api --paginate "repos/$GH_REPO/releases" | jq -rs --arg patch "$patch" '
+            add | map(select(.draft == false and (.tag_name | test($patch))))
+            | max_by(.tag_name | split(".")[-1] | tonumber)
+            | select(.) | [.tag_name, (.body | capture("with upstream (?<sha>[0-9a-f]{40})[.]").sha)] | @tsv')
+          read -r published previous <<< "$release"
+          if [[ -z "$previous" ]] || ! git merge-base --is-ancestor "$previous" "$upstream"; then
+            echo "Cannot verify that upstream main contains the source of $published." >&2
+            exit 1
+          fi
+          if [[ "$published" != "$latest" ]]; then
             # A run can finish the git push and stop during the release upload.
             test "$(git rev-parse "$latest^{commit}")" = "$(git rev-parse HEAD)" || {
               echo "Unpublished tag $latest is not at the wasi-lsp tip." >&2
@@ -60,21 +72,20 @@ jobs:
             exit 0
           fi
 
-          if git merge-base --is-ancestor "$upstream" HEAD && [[ "$FORCE" != true ]]; then
+          if ! git merge-base --is-ancestor "$upstream" HEAD; then
+            # Only the fork's reviewed workflows may run here. Resolve those paths as a tree.
+            bot=(-c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com')
+            git "${bot[@]}" merge --no-ff --no-commit "$upstream" || {
+              test "$?" = 1
+              test -n "$(git ls-files --unmerged -- .github/workflows)"
+            }
+            test "$(git rev-parse --verify MERGE_HEAD)" = "$upstream"
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+            git diff --cached --quiet --diff-filter=U
+            git "${bot[@]}" commit -m "Merge upstream $upstream into wasi-lsp"
+          elif [[ "$FORCE" != true ]]; then
             echo 'wasi-lsp already contains upstream main.'
             exit 0
-          fi
-
-          git -c user.name='github-actions[bot]' \
-            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            merge --no-edit "$upstream"
-
-          # A new upstream workflow must be disabled on the fork before it can land.
-          added_workflows=$(git diff --diff-filter=A --no-renames --name-only origin/wasi-lsp HEAD -- \
-            ':(glob).github/workflows/*.yml' ':(glob).github/workflows/*.yaml')
-          if [[ -n "$added_workflows" ]]; then
-            printf 'New upstream workflow files need a fork policy update:\n%s\n' "$added_workflows" >&2
-            exit 1
           fi
 
           echo "tag=wasi-lsp-v0.1.$(( ${latest##*.} + 1 ))" >> "$GITHUB_OUTPUT"
@@ -111,25 +122,20 @@ jobs:
           cd dist
           sha256sum -c tsrs-lsp.wasm.sha256
 
-      - name: Push branches and publish the release
+      - name: Publish the WASI branch and release
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM: ${{ steps.sync.outputs.upstream }}
           TAG: ${{ steps.sync.outputs.tag }}
         run: |
-          push() {
-            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --atomic origin "$@"
-          }
-          if [[ -z "$TAG" ]]; then
-            if [[ "$UPSTREAM" != "$(git rev-parse origin/main)" ]]; then
-              push "$UPSTREAM:refs/heads/main"
-            fi
-            exit 0
-          fi
-
+          # Only the fork's program branch and its tag belong to this job.
+          # The clean main mirror includes upstream's independently managed workflows.
+          if [[ -z "$TAG" ]]; then exit 0; fi
           if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git diff --quiet origin/wasi-lsp HEAD -- .github/workflows
             git tag "$TAG"
-            push "$UPSTREAM:refs/heads/main" HEAD:refs/heads/wasi-lsp "refs/tags/$TAG"
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push --atomic origin HEAD:refs/heads/wasi-lsp "refs/tags/$TAG"
           fi
 
           version=${TAG#wasi-lsp-v}
