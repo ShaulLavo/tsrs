@@ -44,8 +44,6 @@ jobs:
             echo 'Fork main must be an ancestor of upstream main.' >&2
             exit 1
           }
-          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
-
           patch='^wasi-lsp-v0[.]1[.](0|[1-9][0-9]*)$'
           latest=$(git tag --list 'wasi-lsp-v0.1.*' --sort=-version:refname |
             awk -v pattern="$patch" '$0 ~ pattern && !seen++ { print }')
@@ -55,8 +53,12 @@ jobs:
           release=$(gh api --paginate "repos/$GH_REPO/releases" | jq -rs --arg patch "$patch" '
             add | map(select(.draft == false and (.tag_name | test($patch))))
             | max_by(.tag_name | split(".")[-1] | tonumber)
-            | select(.) | [.tag_name, (.body | capture("with upstream (?<sha>[0-9a-f]{40})[.]").sha)] | @tsv')
+            | select(.) | [.tag_name, ((.body // "") | capture("with upstream (?<sha>[0-9a-f]{40})[.]").sha)] | @tsv')
           read -r published previous <<< "$release"
+          if [[ -z "$published" ]]; then
+            echo 'No published WASI patch release found.' >&2
+            exit 1
+          fi
           if [[ -z "$previous" ]] || ! git merge-base --is-ancestor "$previous" "$upstream"; then
             echo "Cannot verify that upstream main contains the source of $published." >&2
             exit 1
@@ -67,6 +69,15 @@ jobs:
               echo "Unpublished tag $latest is not at the wasi-lsp tip." >&2
               exit 1
             }
+            source=$(git for-each-ref --format='%(subject)' "refs/tags/$latest")
+            if [[ $(git cat-file -t "$latest") != tag || ! "$source" =~ ^[0-9a-f]{40}$ ]] ||
+               ! git merge-base --is-ancestor "$previous" "$source" ||
+               ! git merge-base --is-ancestor "$source" HEAD ||
+               ! git merge-base --is-ancestor "$source" "$upstream"; then
+              echo "Cannot verify the upstream source recorded by $latest." >&2
+              exit 1
+            fi
+            echo "upstream=$source" >> "$GITHUB_OUTPUT"
             echo "tag=$latest" >> "$GITHUB_OUTPUT"
             echo "Resuming release $latest."
             exit 0
@@ -88,6 +99,7 @@ jobs:
             exit 0
           fi
 
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
           echo "tag=wasi-lsp-v0.1.$(( ${latest##*.} + 1 ))" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -133,18 +145,19 @@ jobs:
           if [[ -z "$TAG" ]]; then exit 0; fi
           if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
             git diff --quiet origin/wasi-lsp HEAD -- .github/workflows
-            git tag "$TAG"
+            # Record the exact input even if publication stops between the push and draft.
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$TAG" -m "$UPSTREAM"
             git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
               push --atomic origin HEAD:refs/heads/wasi-lsp "refs/tags/$TAG"
           fi
 
           version=${TAG#wasi-lsp-v}
           build=$(git rev-parse HEAD)
-          source=$(git merge-base HEAD "$UPSTREAM")
           if ! gh release view "$TAG" --json isDraft --jq .isDraft | grep -Fxq true; then
             gh release create "$TAG" --verify-tag --draft \
               --title "tsrs-lsp.wasm $version" \
-              --notes "Single-threaded WASI Preview 1 language server, built from $build with upstream $source. Run the command with no arguments and speak LSP over stdin and stdout."
+              --notes "Single-threaded WASI Preview 1 language server, built from $build with upstream $UPSTREAM. Run the command with no arguments and speak LSP over stdin and stdout."
           fi
           gh release upload "$TAG" --clobber tools/wasi-lsp/dist/tsrs-lsp.wasm tools/wasi-lsp/dist/tsrs-lsp.wasm.sha256
           gh release edit "$TAG" --draft=false --latest
