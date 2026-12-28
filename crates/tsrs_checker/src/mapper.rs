@@ -77,7 +77,7 @@ const TAG_ARRAY_TO_SINGLE: usize = 5;
 const TAG_RARE: usize = 6;
 const LEN_SHIFT: u32 = 48;
 /// Set on a mapper that may be used after the call that created it returns: one stored in a type, signature, symbol
-/// link, lazy member table, node builder context or inference context, or reachable from such a mapper (children of
+/// link, member layout state, node builder context or inference context, or reachable from such a mapper (children of
 /// merged / composite mappers, the context of an inference mapper). Mappers without it are dead once their creator
 /// is done with them and may be recycled there.
 #[cfg(target_pointer_width = "64")]
@@ -297,12 +297,38 @@ impl TypeMapper {
         self.second.get() & ESCAPED != 0
     }
 
+    /// Whether the mapper may be used after the call that created it returns: it escaped, or it is frozen in a shared
+    /// graph, where the escape bit cannot be written.
+    #[inline]
+    pub(crate) fn outlives_creator(&self) -> bool {
+        self.escaped() || tsrs_core::sharedgraph::frozen(self)
+    }
+
     #[inline]
     fn set_escaped(&self) {
         self.second.set(self.second.get() | ESCAPED);
     }
 
+    /// Maps `t`. The simple and array mappers (most calls) are mapped inline: they call nothing, so they need no
+    /// stack frame, and the other kinds go to `map_other`.
+    #[inline]
     pub(crate) fn map(&self, c: &mut Checker, t: P<Type>) -> P<Type> {
+        if matches!(self.first & TAG_MASK, TAG_SIMPLE | TAG_ARRAY) {
+            match self.data() {
+                TypeMapperData::Simple { source, target } => {
+                    return if t == source { target } else { t };
+                }
+                TypeMapperData::Array { sources, targets } => {
+                    return sources.iter().position(|&s| s == t).map_or(t, |i| targets[i]);
+                }
+                _ => {}
+            }
+        }
+        self.map_other(c, t)
+    }
+
+    #[inline(never)]
+    fn map_other(&self, c: &mut Checker, t: P<Type>) -> P<Type> {
         let mut ordered = false;
         match self.data_with_array_order(&mut ordered) {
             TypeMapperData::Simple { source, target } => {
@@ -374,6 +400,31 @@ impl TypeMapper {
                     return c.get_inferred_type(n, i);
                 }
                 t
+            }
+        }
+    }
+
+    /// What `map(t)` returns when that computes nothing (`None` otherwise): the simple and array mappers, a deferred
+    /// one for a type it does not map, and merged and composite mappers of those (a composite one only where its first
+    /// mapper leaves `t` alone; otherwise it instantiates).
+    pub(crate) fn map_known(&self, t: P<Type>) -> Option<P<Type>> {
+        match self.data() {
+            TypeMapperData::Simple { source, target } => Some(if t == source { target } else { t }),
+            TypeMapperData::Array { sources, targets } => {
+                Some(sources.iter().position(|&s| s == t).map_or(t, |i| targets[i]))
+            }
+            TypeMapperData::ArrayToSingle { sources, target } => {
+                Some(if sources.contains(&t) { target } else { t })
+            }
+            TypeMapperData::Deferred { data } => (!data.sources.contains(&t)).then_some(t),
+            TypeMapperData::Function { .. } | TypeMapperData::Inference { .. } => None,
+            TypeMapperData::Merged { m1, m2 } => m2.map_known(m1.map_known(t)?),
+            TypeMapperData::Composite { m1, m2 } => {
+                if m1.map_known(t)? == t {
+                    m2.map_known(t)
+                } else {
+                    None
+                }
             }
         }
     }

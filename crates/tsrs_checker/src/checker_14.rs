@@ -529,7 +529,7 @@ impl Checker {
         t: P<Type>,
     ) -> Option<P<Type>> {
         if !t.object_flags().intersects(ObjectFlags::Reference)
-            || !t.target().unwrap().object_flags().intersects(ObjectFlags::ClassOrInterface)
+            || !t.object_target().unwrap().object_flags().intersects(ObjectFlags::ClassOrInterface)
         {
             return None;
         }
@@ -549,7 +549,7 @@ impl Checker {
             return self.cached_types.get(&key).copied();
         }
         t.object_flags.set(object_flags | ObjectFlags::IdenticalBaseTypeCalculated);
-        let target = t.target().unwrap();
+        let target = t.object_target().unwrap();
         if target.object_flags().intersects(ObjectFlags::Class) {
             let base_type_node = get_base_type_node_of_class(target);
             // A base type expression may circularly reference the class itself (e.g. as an argument to function call), so we only
@@ -930,19 +930,23 @@ impl Checker {
 }
 
 // checker.go:28826
-fn is_export_or_export_expression(location: P<Node>) -> bool {
-    find_ancestor(location, |n| {
-        if let Some(parent) = n.parent() {
-            if is_any_export_assignment(parent) {
-                return parent.expression() == Some(n) && is_entity_name_expression(n);
+fn is_export_or_export_expression(mut node: P<Node>) -> bool {
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            Kind::ExportAssignment => {
+                return parent.expression() == Some(node) && is_entity_name_expression(node);
             }
-            if is_export_specifier(parent) {
-                return parent.as_export_specifier().name == n || parent.property_name() == Some(n);
+            Kind::ExportSpecifier => {
+                return parent.as_export_specifier().name == node
+                    || parent.property_name() == Some(node);
             }
+            Kind::PropertyAccessExpression => {
+                node = parent;
+            }
+            _ => return false,
         }
-        false
-    })
-    .is_some()
+    }
+    false
 }
 
 // checker.go:28841
@@ -986,6 +990,16 @@ impl Checker {
         }
     }
 
+    #[inline]
+    fn is_alias_already_marked_referenced(&self, symbol: P<Symbol>) -> bool {
+        self.alias_symbol_links.try_get(symbol).is_some_and(|links| {
+            links.referenced.get()
+                && links.alias_target.get().is_some_and(|target| {
+                    !target.flags().intersects(SymbolFlags::Alias | SymbolFlags::ExportValue)
+                })
+        })
+    }
+
     // checker.go:28877
     fn mark_property_alias_referenced(
         &mut self,
@@ -993,15 +1007,26 @@ impl Checker {
         prop_symbol: Option<P<Symbol>>,
         parent_type: Option<P<Type>>,
     ) {
-        if is_part_of_import_equals_module_reference(location) {
-            return;
-        }
         let left = if is_property_access_expression(location) {
             location.expression().unwrap()
         } else {
             location.as_qualified_name().left
         };
         if is_this_identifier(left) || !is_identifier(left) {
+            return;
+        }
+        if parent_type.is_some()
+            && let Some(parent_symbol) = self
+                .symbol_node_links
+                .try_get_if_id_assigned(left)
+                .and_then(|links| links.resolved_symbol.get())
+            && (parent_symbol == self.unknown_symbol
+                || !is_non_local_alias(parent_symbol, SymbolFlags::Value /*excludes*/)
+                || self.is_alias_already_marked_referenced(parent_symbol))
+        {
+            return;
+        }
+        if is_part_of_import_equals_module_reference(location) {
             return;
         }
         let parent_symbol = self.get_resolved_symbol(left);
@@ -1283,11 +1308,12 @@ impl Checker {
                                     }
                                 } else if helper
                                     .intersects(ExternalEmitHelpers::RewriteRelativeImportExtension)
-                                    && !self
-                                        .program
-                                        .as_module_specifier_generation_host()
-                                        .content_mapper_extension_rewrites()
-                                        .is_empty()
+                                    && tsrs_core::tspath::has_runtime_extension_rewrites(
+                                        &self
+                                            .program
+                                            .as_module_specifier_generation_host()
+                                            .content_mapper_extension_rewrites(),
+                                    )
                                     && !self.has_signature_with_arity_greater_than(symbol, 3)
                                 {
                                     self.error(Some(location), &diagnostics::THIS_SYNTAX_REQUIRES_AN_IMPORTED_HELPER_NAMED_1_WITH_2_PARAMETERS_WHICH_IS_NOT_COMPATIBLE_WITH_THE_ONE_IN_0_CONSIDER_UPGRADING_YOUR_VERSION_OF_0, &[&EXTERNAL_HELPERS_MODULE_NAME_TEXT, &name, &4]);
@@ -1537,9 +1563,12 @@ impl Checker {
         if !self.can_collect_symbol_alias_accessibility_data {
             return;
         }
-        if is_non_local_alias(symbol, SymbolFlags::Value /*excludes*/)
-            && !is_in_type_query(location)
+        if !is_non_local_alias(symbol, SymbolFlags::Value /*excludes*/)
+            || self.is_alias_already_marked_referenced(symbol)
         {
+            return;
+        }
+        if !is_in_type_query(location) {
             let target = self.resolve_alias(symbol);
             if self
                 .get_symbol_flags_ex(
@@ -1552,14 +1581,14 @@ impl Checker {
                 // (because the const enum value will not be inlined), or if (2) the alias is an export
                 // of a const enum declaration that will be preserved.
                 if self.compiler_options.get_isolated_modules()
-                    || self.compiler_options.should_preserve_const_enums()
-                        && is_export_or_export_expression(location)
                     || {
                         let export_symbol = self
                             .get_export_symbol_of_value_symbol_if_exported(Some(target))
                             .unwrap();
                         !is_const_enum_or_const_enum_only_module(export_symbol)
                     }
+                    || self.compiler_options.should_preserve_const_enums()
+                        && is_export_or_export_expression(location)
                 {
                     self.mark_alias_symbol_as_referenced(symbol);
                 }
@@ -1992,11 +2021,36 @@ impl Checker {
     }
 
     // checker.go:29623
+    /// tsrs: the same texts and types give the same type, so the result is remembered (Go builds it again: for a
+    /// union placeholder, the union of every combination). Only a call without side effects is (`effect_free_since`):
+    /// a mapped type with an `as` clause among `types` instantiates its name type every time, and can report TS2589 or
+    /// TS2590 while the result is still `string`, and reducing the union of combinations relates string literals to
+    /// `string & T` placeholders, which can read an interface whose base types are still being resolved. Nothing is
+    /// stored while any base types are being resolved: a cycle's base types stay provisional until
+    /// `canonicalize_base_type_cycles` runs, after the inner `get_base_types` has returned. An error result is not
+    /// stored either, so a later call reports it again.
     pub(crate) fn get_template_literal_type(
         &mut self,
         texts: &[&str],
         types: &[P<Type>],
     ) -> P<Type> {
+        let key = get_template_type_key(texts, types);
+        if let Some(t) = self.template_literal_results.get(&key) {
+            return t;
+        }
+        let mark = self.effect_mark();
+        let result = self.get_template_literal_type_uncached(texts, types);
+        if self.effect_free_since(mark, Some(result))
+            && self.base_types_depth == 0
+            && !result.flags().intersects(TypeFlags::Any)
+        {
+            self.template_literal_results.insert(key, result);
+        }
+        result
+    }
+
+    /// Combinations of a union placeholder recurse here, so only the whole union is remembered.
+    fn get_template_literal_type_uncached(&mut self, texts: &[&str], types: &[P<Type>]) -> P<Type> {
         let union_index =
             find_index(types, |t| t.flags().intersects(TypeFlags::Never | TypeFlags::Union));
         if let Some(union_index) = union_index {
@@ -2008,7 +2062,7 @@ impl Checker {
             return self
                 .map_type(types[union_index], |c, t| {
                     replaced[union_index] = t;
-                    Some(c.get_template_literal_type(texts, &replaced))
+                    Some(c.get_template_literal_type_uncached(texts, &replaced))
                 })
                 .unwrap();
         }
@@ -2034,6 +2088,7 @@ impl Checker {
             new_texts: Vec::new(),
             sb: std::mem::take(sb),
             text_length: 0,
+            measured: 0,
             too_large: false,
         };
         state.sb.push_str(texts[0]);
@@ -2133,7 +2188,8 @@ struct TemplateSpansState {
     new_types: Vec<P<Type>>,
     new_texts: Vec<String>,
     sb: String,
-    text_length: usize, // combined length of the segments already moved into newTexts
+    text_length: usize, // Go bytes counted across completed segments and the measured prefix of sb
+    measured: usize,    // bytes of sb already accounted for, in the cooked representation
     too_large: bool,
 }
 
@@ -2162,13 +2218,21 @@ fn add_template_spans(
         } else if c.is_generic_index_type(t) || c.is_pattern_literal_placeholder_type(t) {
             state.new_types.push(t);
             state.new_texts.push(stringutil::combine_surrogate_pairs(&state.sb).into_owned());
-            state.text_length += state.sb.len();
+            state.text_length += stringutil::js_string_wire_len(&state.sb[state.measured..]);
+            state.measured = 0;
             state.sb.clear();
             state.sb.push_str(texts[i + 1]);
         } else {
             return false;
         }
-        if state.text_length + state.sb.len() > MAX_TEMPLATE_LITERAL_TYPE_LENGTH
+        // The internal encoding can be wider than Go's. Only measure near the
+        // limit, and never rescan the prefix when more spans are appended.
+        if state.text_length + (state.sb.len() - state.measured) > MAX_TEMPLATE_LITERAL_TYPE_LENGTH
+        {
+            state.text_length += stringutil::js_string_wire_len(&state.sb[state.measured..]);
+            state.measured = state.sb.len();
+        }
+        if state.text_length > MAX_TEMPLATE_LITERAL_TYPE_LENGTH
             || state.new_types.len() > MAX_TEMPLATE_LITERAL_TYPE_SPANS
         {
             state.too_large = true;
@@ -2527,6 +2591,7 @@ impl Checker {
             let links = self.signature_links.get(iife);
             let cached = links.resolved_signature.get();
             links.resolved_signature.set(Some(self.any_signature));
+            self.flow_memo.untyped_iife_parameters += 1;
 
             let t: Option<P<Type>> = if index_of_parameter < args.len() {
                 let arg_type = self.check_expression(args[index_of_parameter]);
@@ -2536,6 +2601,7 @@ impl Checker {
             } else {
                 Some(self.undefined_widening_type)
             };
+            self.flow_memo.untyped_iife_parameters -= 1;
             links.resolved_signature.set(cached);
             return t;
         }
@@ -3084,6 +3150,8 @@ impl Checker {
         {
             // Not the final contextual type (flow memo).
             self.flow_memo.taint(0);
+            self.shared_track.events |= 2; // sharedresults.rs
+            self.note_call_reentry(call_target);
             self.resolving_signature
         } else {
             self.get_resolved_signature(call_target, None, CheckMode::Normal)

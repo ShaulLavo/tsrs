@@ -10,7 +10,7 @@ pub mod host;
 mod incremental;
 pub mod program;
 mod programtosnapshot;
-mod referencemap;
+pub mod referencemap;
 pub mod snapshot;
 mod snapshottobuildinfo;
 
@@ -23,4 +23,6 @@ pub use incremental::{
 pub use program::{
     Program, SemanticDiagnosticsState, SignatureUpdateKind, TestingData, new_program,
 };
+pub use programtosnapshot::global_file_order_changed;
 pub use snapshot::{FileEmitKind, FileInfo, compute_hash, get_file_emit_kind};
+pub use snapshottobuildinfo::snapshot_to_build_info;

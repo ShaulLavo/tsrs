@@ -91,9 +91,10 @@ fn get_instantiated_type_part(
                 ObjectFlags::Anonymous | ObjectFlags::InstantiationExpressionType,
                 Some(symbol),
             );
+            let members = c.get_members(t);
             c.set_structured_type_members(
                 result,
-                resolved.members(),
+                members,
                 &call_signatures,
                 &construct_signatures,
                 resolved.index_infos(),
@@ -776,8 +777,9 @@ impl Checker {
         // or parameter. The flow container is the innermost function starting with which we analyze the control
         // flow graph to determine the control flow based type.
         let is_parameter = ast::get_root_declaration(declaration).kind() == Kind::Parameter;
-        let declaration_container = Self::get_control_flow_container(declaration);
         let mut flow_container = Self::get_control_flow_container(node);
+        let declaration_container =
+            Self::get_control_flow_container_with_hint(declaration, flow_container);
         let is_outer_variable = flow_container != declaration_container;
         let is_spread_destructuring_assignment_target = node.parent().is_some()
             && node.parent().unwrap().parent().is_some()
@@ -854,9 +856,7 @@ impl Checker {
         // A variable is considered uninitialized when it is possible to analyze the entire control flow graph
         // from declaration to use, and when the variable's declared type doesn't include undefined but the
         // control flow based type does include undefined.
-        if !self.is_evolving_array_operation_target(node)
-            && (t == self.auto_type || t == self.auto_array_type)
-        {
+        if type_is_automatic && !self.is_evolving_array_operation_target(node) {
             if flow_type == self.auto_type || flow_type == self.auto_array_type {
                 if self.no_implicit_any {
                     let symbol_string = self.symbol_to_string(symbol);
@@ -1347,13 +1347,37 @@ impl Checker {
 
     // checker.go:11639
     pub(crate) fn get_control_flow_container(node: P<Node>) -> Option<P<Node>> {
-        ast::find_ancestor(node.parent(), |node| {
-            ast::is_function_like(node)
-                && ast::get_immediately_invoked_function_expression(node).is_none()
-                || ast::is_module_block(node)
-                || ast::is_source_file(node)
-                || ast::is_property_declaration(node)
+        ast::find_ancestor(node.parent(), |node| match node.kind() {
+            Kind::ModuleBlock | Kind::SourceFile | Kind::PropertyDeclaration => true,
+            kind => {
+                ast::is_function_like_kind(kind)
+                    && ast::get_immediately_invoked_function_expression(node).is_none()
+            }
         })
+    }
+
+    fn get_control_flow_container_with_hint(
+        node: P<Node>,
+        hint: Option<P<Node>>,
+    ) -> Option<P<Node>> {
+        let mut cur = node.parent();
+        while let Some(current) = cur {
+            if Some(current) == hint {
+                return hint;
+            }
+            match current.kind() {
+                Kind::ModuleBlock | Kind::SourceFile | Kind::PropertyDeclaration => {
+                    return Some(current);
+                }
+                kind if ast::is_function_like_kind(kind)
+                    && ast::get_immediately_invoked_function_expression(current).is_none() =>
+                {
+                    return Some(current);
+                }
+                _ => cur = current.parent(),
+            }
+        }
+        None
     }
 
     // checker.go:11645
@@ -1852,7 +1876,12 @@ impl Checker {
         let Some(value_declaration) = value_declaration else {
             return;
         };
-        if ast::get_source_file_of_node(node).unwrap().is_declaration_file() {
+        // tsrs: the flag test first. A declaration file is parsed in an ambient context, so each of its nodes is
+        // ambient, and the walk up to the source file (about 0.5% of a check, run on every property access) is only
+        // needed for an ambient node.
+        if node.flags().intersects(NodeFlags::Ambient)
+            && ast::get_source_file_of_node(node).unwrap().is_declaration_file()
+        {
             return;
         }
         let mut diagnostic: Option<P<Diagnostic>> = None;
@@ -2770,6 +2799,8 @@ impl Checker {
         }
         let links = self.assertion_links.get(node);
         links.expr_type.set(Some(expr_type));
+        // Deferred checking reads `expr_type` from the last evaluation, so the flow memo must not skip it.
+        self.flow_memo.taint(0);
         self.check_node_deferred(node);
         self.get_type_from_type_node(type_node)
     }
@@ -3662,7 +3693,10 @@ impl Checker {
             if ast::is_declaration_node(left_parent)
                 && ast::get_assignment_declaration_kind(left_parent)
                     == JSDeclarationKind::ExportsProperty
-                && let Some(symbol) = self.symbol_node_links.get(left).resolved_symbol.get()
+                && let Some(symbol) = self
+                    .symbol_node_links
+                    .try_get_if_id_assigned(left)
+                    .and_then(|links| links.resolved_symbol.get())
                 && symbol.declarations().len() > 1
                 && right_type.flags().intersects(TypeFlags::Undefined)
             {
