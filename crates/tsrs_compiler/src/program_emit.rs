@@ -8,7 +8,7 @@
 // file's checker (`newEmitHost`) and then prints it; so does tsrs. Each file's result goes into a slot indexed by its
 // position in the emit list, and `combine_emit_results` runs in input order, which is Go's observable order.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,10 @@ pub struct EmitOptions<'a> {
     pub emit_only: EmitOnly,
     pub force_emit: bool,
     pub write_file: Option<WriteFile<'a>>,
+    /// tsrs-only: declaration text that stands for everything another file can see of a file, for a signature that lint
+    /// results of its importers depend on, not for a `.d.ts`: private members keep their types, `stripInternal` and
+    /// `removeComments` are ignored, and the type of an expression in error differs from `any`.
+    pub shape_text: bool,
 }
 
 // program.go:1862
@@ -254,6 +258,53 @@ impl Program {
         ))
     }
 
+    /// tsrs-only: whether `noEmitOnError` lets every one of `files` be emitted, decided in passes over the checkers
+    /// instead of one `handle_no_emit_options` per file. The passes keep the order of `GetDiagnosticsOfAnyProgram`:
+    /// configuration, program, syntactic and global diagnostics, the semantic diagnostics, the global ones again, and
+    /// the declaration diagnostics (which the incremental program has normally asked for already). False also when the answer is not known (no built-in checker pool, a
+    /// single-threaded program, a cancelled `ctx`); the caller then asks file by file.
+    ///
+    /// A file can be the first to need a missing global type, and Go's per-file tasks then emit whichever files asked
+    /// before it was reported. The answers here are two of Go's outcomes: if a semantic check reports it, no file is
+    /// emitted (the calls that follow find it up front); if only a declaration transform does, every file is, since Go
+    /// does not look at the globals again after that.
+    pub fn no_emit_on_error_allows_all(
+        &'static self,
+        ctx: &Context,
+        files: &[P<SourceFile>],
+    ) -> bool {
+        if self.single_threaded()
+            || self.options().list_files_only.is_true()
+            || !self.get_config_file_parsing_diagnostics().is_empty()
+            || !self.get_program_diagnostics().is_empty()
+            || !self.get_global_diagnostics(ctx).is_empty()
+            || files.iter().any(|&f| !self.get_syntactic_diagnostics(ctx, Some(f)).is_empty())
+        {
+            return false;
+        }
+        // Whether `has_errors` is false for every file, asked on the file's checker.
+        let all_clean = |has_errors: &(
+                              dyn Fn(&mut crate::checkerpool::Checker, P<SourceFile>) -> bool + Sync
+                          )| {
+            // Relaxed: a flag that only ever turns off, read once the checkers' threads have been joined.
+            let clean = AtomicBool::new(true);
+            let ran = self.for_each_checker_group(ctx, files, |checker, _, file| {
+                if clean.load(Ordering::Relaxed) && has_errors(checker, file) {
+                    clean.store(false, Ordering::Relaxed); // Relaxed: as for the load.
+                }
+            });
+            ran && clean.into_inner() && !ctx.is_canceled()
+        };
+        all_clean(&|checker, file| {
+            !self.get_semantic_diagnostics_with_checker(ctx, checker, file).is_empty()
+        }) && self.get_global_diagnostics(ctx).is_empty()
+            && !ctx.is_canceled()
+            && (!self.options().get_emit_declarations()
+                || all_clean(&|checker, file| {
+                    !self.get_declaration_diagnostics_with_checker(ctx, checker, file).is_empty()
+                }))
+    }
+
     /// The emit of `emit`, with each emitted file's result kept apart (in the order of the files), and without the
     /// `noEmit` / `noEmitOnError` handling (`handle_no_emit_options`), which the caller applies. The files run on their
     /// checkers' threads, so one call over many files is the parallel equivalent of a call per file (the incremental
@@ -328,6 +379,7 @@ impl Program {
                     force_emit: options.force_emit,
                     ctx,
                     write_file: options.write_file,
+                    shape_text: options.shape_text,
                     times: &times,
                     pending_js: None,
                     pending_declaration: None,

@@ -1,12 +1,10 @@
 use crate::*;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::OnceCell;
 use std::fmt::Display;
 use tsrs_ast as ast;
 use tsrs_ast::*;
 use tsrs_core::*;
 use tsrs_diagnostics as diagnostics;
-use tsrs_diagnostics::Message;
 
 // Non-function declarations in checker.go:15239-17432 (hand-ported by checker-foundation):
 //   type ExportCollision (checker.go:16464)
@@ -3072,7 +3070,7 @@ impl Checker {
     /// so that `get_type_of_symbol` returns it without a frame (the functions that compute it are out of line).
     #[inline]
     fn resolved_type_of_value_symbol(&self, symbol: P<Symbol>) -> Option<P<Type>> {
-        self.value_symbol_links.try_get_if_id_assigned(symbol)?.resolved_type.get()
+        self.value_symbol_links.resolved_type(symbol)
     }
 
     /// What `get_type_of_symbol(symbol)` returns, without side effects, when that is a type it already resolved

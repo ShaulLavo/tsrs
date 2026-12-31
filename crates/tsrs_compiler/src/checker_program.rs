@@ -15,6 +15,10 @@ impl tsrs_checker::Program for Program {
         Program::options(self)
     }
 
+    fn wants_suggestions(&self) -> bool {
+        self.opts.suggestions
+    }
+
     fn source_files(&self) -> &'static [P<SourceFile>] {
         self.files
     }
@@ -227,10 +231,10 @@ impl tsrs_modulespecifiers::ModuleSpecifierGenerationHost for Program {
         Program::get_mode_for_usage_location(self, file, module_specifier)
     }
 
-    fn exports_module_name_cache(
+    fn module_name_cache(
         &self,
         options: &tsrs_core::CompilerOptions,
-    ) -> Option<&tsrs_modulespecifiers::ExportsModuleNameCache> {
-        std::ptr::eq(options, &raw const *self.options()).then_some(&self.exports_module_name_cache)
+    ) -> Option<&tsrs_modulespecifiers::ModuleNameCache> {
+        std::ptr::eq(options, &raw const *self.options()).then_some(&self.module_name_cache)
     }
 }
