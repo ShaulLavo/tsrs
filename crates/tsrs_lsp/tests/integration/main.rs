@@ -1,4 +1,5 @@
 mod dynamic_queue_test;
+mod format_marked_test;
 mod isolated;
 mod lsptestutil;
 mod lspwatcher_test;

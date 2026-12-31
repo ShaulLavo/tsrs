@@ -113,6 +113,7 @@ rules are shared, so other watcher differences can also affect the language serv
 | `trackFlakyDiagnostics` check | Runs a full emit (writing nothing) between the two diagnostic passes | Runs the passes back to back; does not exercise emit-induced changes |
 | Indent, tab and base indent size | No limit | Capped at 100 |
 | Trailing whitespace after the last token (formatting with `trimTrailingWhitespace`) | Re-trims lines between trailing comments, which can return the same delete edit twice; with CRLF line endings this also trims the spaces after a `//` comment followed by another comment | Trims each line once (clients reject overlapping edits) and keeps those spaces. The [formatter oracle](../crates/tsrs_ls/tests/integration/format/oracle_test.rs) lists the 2 of 13,198 corpus files this changes |
+| Formatting a text that starts with a byte order mark (U+FEFF) | Takes the mark for a space: document formatting deletes it, lines formatted on their own gain a column, comment lines lose one, and a shebang after it is formatted as code | Keeps the mark and returns the edits of the same text without it; the text is parsed again for the request |
 | Integer preferences (`tabSize`, `indentSize`, `baseIndentSize`, `maximumHoverLength`) | Go `int` (64-bit on 64-bit builds) | 32-bit storage; values within the 64-bit range can wrap when narrowed. Formatting `tabSize` is also narrowed to 32 bits |
 | `locale` from the client | Parses BCP 47 tags and uses available translations | Accepts any non-empty string; messages stay in English |
 | `GOMEMLIMIT` (from `js/ts.server.goMemLimit`) | Memory limit | No effect |
@@ -125,7 +126,8 @@ rules are shared, so other watcher differences can also affect the language serv
 [Language server](LSP.md) has the threading model and other known gaps. Sources:
 [`server.rs`](../crates/tsrs_lsp/src/server.rs), [`workerpool.rs`](../crates/tsrs_lsp/src/workerpool.rs),
 [`runslots.rs`](../crates/tsrs_core/src/runslots.rs),
-[`userpreferences.rs`](../crates/tsrs_ls/src/lsutil/userpreferences.rs) and
+[`userpreferences.rs`](../crates/tsrs_ls/src/lsutil/userpreferences.rs),
+[`lsformat.rs`](../crates/tsrs_ls/src/lsformat.rs) and
 [`format/api.rs`](../crates/tsrs_ls/src/format/api.rs).
 
 ## API

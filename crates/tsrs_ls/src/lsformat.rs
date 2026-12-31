@@ -1,9 +1,11 @@
 // Port of ls/format.go. Renamed: module `format` is Go package `internal/format`.
 
 use tsrs_ast::{self as ast, CommentRange, Kind, Node, SourceFile};
+use tsrs_core::arena::Region;
 use tsrs_core::context::Context;
 use tsrs_core::{P, TextChange, TextRange};
 use tsrs_lsproto as lsproto;
+use tsrs_parser as parser;
 use tsrs_scanner as scanner;
 
 use crate::astnav;
@@ -309,12 +311,16 @@ impl LanguageService {
             options.clone(),
             &options.new_line_character,
         );
-        format::format_selection(
-            &ctx,
-            file,
-            r.pos().expect_source("formatting ranges have source positions"),
-            r.end().expect_source("formatting ranges have source positions"),
-        )
+        let start = r.pos().expect_source("formatting ranges have source positions");
+        let end = r.end().expect_source("formatting ranges have source positions");
+        format_without_mark(file, |file, mark| {
+            format::format_selection(
+                &ctx,
+                file,
+                start.saturating_sub(mark),
+                end.saturating_sub(mark),
+            )
+        })
     }
 
     // format.go:220
@@ -328,7 +334,7 @@ impl LanguageService {
             options.clone(),
             &options.new_line_character,
         );
-        format::format_document(&ctx, file)
+        format_without_mark(file, |file, _| format::format_document(&ctx, file))
     }
 
     // format.go:229
@@ -345,18 +351,53 @@ impl LanguageService {
             &options.new_line_character,
         );
 
-        let token_at_position = astnav::get_token_at_position(file, position);
-        if is_in_comment(file, position, token_at_position).is_none() {
-            return match key {
+        format_without_mark(file, |file, mark| {
+            let position = position.saturating_sub(mark);
+            let token_at_position = astnav::get_token_at_position(file, position);
+            if is_in_comment(file, position, token_at_position).is_some() {
+                return Vec::new();
+            }
+            match key {
                 "{" => format::format_on_opening_curly(&ctx, file, position),
                 "}" => format::format_on_closing_curly(&ctx, file, position),
                 ";" => format::format_on_semicolon(&ctx, file, position),
                 "\n" => format::format_on_enter(&ctx, file, position),
                 _ => Vec::new(),
-            };
-        }
-        Vec::new()
+            }
+        })
     }
+}
+
+const BYTE_ORDER_MARK: char = '\u{FEFF}';
+// The AST of a file takes about this many times its text.
+const TREE_BYTES_PER_TEXT_BYTE: usize = 8;
+
+// tsrs-only: `format` for a file whose text may start with a byte order mark. The formatter takes the mark for a
+// space: it deletes it or counts it as a column of indentation (as Go does). Such a file is parsed again without the
+// mark, in a region that is freed on return. `format` gets that file and the mark's length, which it subtracts from
+// positions in the original text; the returned changes are moved back.
+fn format_without_mark(
+    file: P<SourceFile>,
+    format: impl FnOnce(P<SourceFile>, u32) -> Vec<TextChange>,
+) -> Vec<TextChange> {
+    let Some(text) = file.text().strip_prefix(BYTE_ORDER_MARK) else {
+        return format(file, 0);
+    };
+    let mark = BYTE_ORDER_MARK.len_utf8() as u32;
+    let region = Region::new(text.len().saturating_mul(TREE_BYTES_PER_TEXT_BYTE));
+    let unmarked = {
+        let _scope = region.enter();
+        parser::parse_source_file_owned(
+            file.parse_options().clone(),
+            text.to_string(),
+            file.script_kind(),
+        )
+    };
+    let mut changes = format(unmarked, mark);
+    for change in &mut changes {
+        change.text_range = TextRange::new(change.pos() + mark, change.end() + mark);
+    }
+    changes
 }
 
 // Unlike the TS implementation, this function *will not* compute default values for
