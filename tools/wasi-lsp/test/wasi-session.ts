@@ -42,6 +42,20 @@ const COMPOSITE_PROJECT: Files = {
   "/p/b.ts": "export const second = 2;\n",
 };
 
+// `three` references `two`, which references `one`, whose file uses one in `three`.
+const REFERENCE_CHAIN: Files = {
+  "/p/one/tsconfig.json": '{"compilerOptions":{"composite":true}}',
+  "/p/one/a.ts": "export const first = 1;\n",
+  "/p/one/b.ts": 'import { third } from "../three/c";\nexport const second = third;\n',
+  "/p/two/tsconfig.json": '{"compilerOptions":{"composite":true},"references":[{"path":"../one"}]}',
+  "/p/three/tsconfig.json": '{"references":[{"path":"../two"}]}',
+  "/p/three/c.ts": "export const third = 3;\n",
+};
+const MISSING_REFERENCE: Files = {
+  "/p/tsconfig.json": '{"compilerOptions":{"composite":true},"references":[{"path":"../missing"}]}',
+  "/p/a.ts": "export const first = 1;\n",
+};
+
 async function serve(path: string, preopen: string) {
   const wasi = new WASI({ version: "preview1", preopens: { "/": preopen }, returnOnExit: true });
   const module = await WebAssembly.compile(readFileSync(path));
@@ -89,15 +103,31 @@ const CASES: Record<string, (path: string) => Promise<void>> = {
     }),
   "request on a deleted file of a composite project": (path) =>
     session(path, COMPOSITE_PROJECT, async (server) => {
-      const hover = (file: string) =>
-        server.request("textDocument/hover", {
-          textDocument: { uri: `file://${file}` },
-          position: { line: 0, character: "export const ".length },
-        });
-      assert.match((await hover("/p/b.ts")).contents.value, /const second/);
+      assert.match((await server.hover("/p/b.ts")).contents.value, /const second/);
       server.remove("/p/b.ts");
-      await assert.rejects(hover("/p/b.ts"), /no project found/);
-      assert.match((await hover("/p/a.ts")).contents.value, /const first/);
+      await assert.rejects(server.hover("/p/b.ts"), /no project found/);
+      assert.match((await server.hover("/p/a.ts")).contents.value, /const first/);
+    }),
+  "request after the folder of an open file and its project are deleted": (path) =>
+    session(path, MISSING_REFERENCE, async (server) => {
+      server.open("/p/a.ts");
+      assert.match((await server.hover("/p/a.ts")).contents.value, /const first/);
+      server.remove("/p");
+      assert.match((await server.hover("/p/a.ts")).contents.value, /const first/);
+    }),
+  "references after the middle project of a reference chain is deleted": (path) =>
+    session(path, REFERENCE_CHAIN, async (server) => {
+      const referencingFiles = async (file: string) => {
+        const locations = await server.request("textDocument/references", {
+          ...server.exportedName(file),
+          context: { includeDeclaration: true },
+        });
+        return locations.map(({ uri }: { uri: string }) => uri);
+      };
+      await server.hover("/p/three/c.ts");
+      assert.deepEqual(await referencingFiles("/p/one/a.ts"), ["file:///p/one/a.ts"]);
+      server.remove("/p/two/tsconfig.json");
+      assert.deepEqual(await referencingFiles("/p/one/a.ts"), ["file:///p/one/a.ts"]);
     }),
 };
 
@@ -192,10 +222,19 @@ class Server {
     this.send({ method: "workspace/didChangeWatchedFiles", params: { changes } });
   }
 
-  remove(file: string) {
-    rmSync(join(this.#scratch, file));
-    const changes = [{ uri: `file://${file}`, type: FILE_DELETED }];
+  remove(path: string) {
+    rmSync(join(this.#scratch, path), { recursive: true });
+    const changes = [{ uri: `file://${path}`, type: FILE_DELETED }];
     this.send({ method: "workspace/didChangeWatchedFiles", params: { changes } });
+  }
+
+  // The name declared after `export const ` on the first line.
+  exportedName(file: string) {
+    return { textDocument: { uri: `file://${file}` }, position: { line: 0, character: "export const ".length } };
+  }
+
+  hover(file: string): Promise<any> {
+    return this.request("textDocument/hover", this.exportedName(file));
   }
 
   // The titles of the fixes for an error on `name`, which starts the file.

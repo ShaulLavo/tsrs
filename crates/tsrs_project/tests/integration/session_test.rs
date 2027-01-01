@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tsrs_core::ScriptKind;
+use tsrs_core::collections::Set;
 use tsrs_core::context::Context;
 use tsrs_core::tspath::Path;
 use tsrs_lsproto as lsproto;
@@ -965,6 +966,53 @@ fn did_change_watched_files_delete_requested_file_of_composite_project() {
 
     let source_file = ls_program(&session, DELETED).get_source_file(DELETED).unwrap();
     assert_eq!(source_file.text(), "export const x = 2;");
+}
+
+// Not a Go test: Go panics on the nil entry of the deleted project. Two projects reference the deleted one, so in any
+// order at least one of them is visited after the deletion.
+#[test]
+fn did_change_watched_files_delete_config_in_the_middle_of_a_reference_chain() {
+    const FIRST_CONFIG: &str = "/home/projects/first/tsconfig.json";
+    const SECOND_CONFIG: &str = "/home/projects/second/tsconfig.json";
+    const LAST_CONFIG: &str =
+        r#"{ "compilerOptions": { "noLib": true }, "references": [{ "path": "../second" }] }"#;
+    const LAST_FILES: [&str; 2] =
+        ["/home/projects/third/index.ts", "/home/projects/fourth/index.ts"];
+    let (session, utils) = setup(&[
+        (FIRST_CONFIG, r#"{ "compilerOptions": { "noLib": true, "composite": true } }"#),
+        ("/home/projects/first/index.ts", "export const first = 1;"),
+        (
+            SECOND_CONFIG,
+            r#"{
+                "compilerOptions": { "noLib": true, "composite": true },
+                "references": [{ "path": "../first" }]
+            }"#,
+        ),
+        ("/home/projects/second/index.ts", "export const second = 2;"),
+        ("/home/projects/third/tsconfig.json", LAST_CONFIG),
+        (LAST_FILES[0], "export const third = 3;"),
+        ("/home/projects/fourth/tsconfig.json", LAST_CONFIG),
+        (LAST_FILES[1], "export const fourth = 4;"),
+    ]);
+    for file in LAST_FILES {
+        ls_program(&session, file);
+    }
+    let second = Path::from(SECOND_CONFIG);
+    session.with_snapshot_loading_project_tree(&ctx(), None, |snapshot| {
+        assert!(snapshot.project_collection.configured_project(&second).is_some());
+    });
+
+    utils.fs().remove(SECOND_CONFIG).unwrap();
+    watch_changed(&session, SECOND_CONFIG, lsproto::FileChangeType::DELETED);
+
+    let mut referenced: Set<Path> = Set::new();
+    referenced.add(Path::from(FIRST_CONFIG));
+    session.with_snapshot_loading_project_tree(&ctx(), Some(referenced), |snapshot| {
+        assert!(snapshot.project_collection.configured_project(&second).is_none());
+    });
+    for file in LAST_FILES {
+        assert!(ls_program(&session, file).get_source_file(file).is_some());
+    }
 }
 
 // session_test.go:757 TestSession/DidChangeWatchedFiles/delete explicitly included file

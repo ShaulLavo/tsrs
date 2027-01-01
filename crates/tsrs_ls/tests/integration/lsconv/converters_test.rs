@@ -478,3 +478,16 @@ fn utf8_offset_inside_character_snaps_to_its_start() {
         15
     );
 }
+
+// Not a Go test: Go panics on the nil line map.
+#[test]
+fn file_without_line_map_converts_with_its_own_text() {
+    let text = "first;\nconst s = \"\u{1F600}\";\n";
+    let (with_map, script) = new_test_converters(text);
+    let without_map = new_converters(lsproto::PositionEncodingKind::UTF16, |_| None);
+    for offset in [0_u32, 9, 22, 24] {
+        let (position, _) = with_map.to_lsp_position(&script, offset.into());
+        assert_eq!(without_map.to_lsp_position(&script, offset.into()).0, position, "{offset}");
+        assert_eq!(without_map.line_and_character_to_position(&script, position), offset);
+    }
+}
