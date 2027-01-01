@@ -1010,11 +1010,16 @@ impl RegistryBuilder<'_> {
         for (project_id, &new_file_names) in &change.rebuilt_programs {
             if let Some(bucket) = self.projects.get(project_id) {
                 bucket.change(|bucket| {
-                    bucket.state.new_program_structure = if new_file_names {
+                    let structure = if new_file_names {
                         NewProgramStructure::DifferentFileNames
                     } else {
                         NewProgramStructure::SameFileNames
                     };
+                    // tsrs-only: several programs can be built before the next import request.
+                    // Go keeps only the last change and then misses new files; keep the strongest
+                    // change since the bucket was last checked.
+                    bucket.state.new_program_structure =
+                        bucket.state.new_program_structure.max(structure);
                 });
             }
         }
