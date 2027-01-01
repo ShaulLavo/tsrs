@@ -14,6 +14,8 @@ type Files = Record<string, string>;
 const SERVE = "--serve";
 const UNKNOWN_NAME = 2304;
 const UMD_GLOBAL_IN_MODULE = 2686;
+const FILE_CREATED = 1;
+const FILE_CHANGED = 2;
 const FILE_DELETED = 3;
 // The directory walk reads this many folders itself and hands the rest to rayon.
 const INLINE_FOLDERS = 64;
@@ -65,6 +67,20 @@ const CASES: Record<string, (path: string) => Promise<void>> = {
       for (const file of ["/p/a.ts", "/p/b.ts", "/p/a.ts"]) {
         assert.deepEqual(await server.quickFixes(file, "helper", UNKNOWN_NAME), ['Add import from "./main"']);
       }
+    }),
+  "import after a file creation and config change followed by typing": (path) =>
+    session(path, CLOSED_FILES, async (server) => {
+      const file = "/p/a.ts";
+      server.open(file);
+      assert.deepEqual(await server.quickFixes(file, "helper", UNKNOWN_NAME), ['Add import from "./main"']);
+      server.writeAndNotify([
+        ["/p/new.ts", "export const added = 1;\n", FILE_CREATED],
+        ["/p/tsconfig.json", '{"compilerOptions":{"strict":true}}', FILE_CHANGED],
+      ]);
+      const textDocument = { uri: "file://" + file, version: 2 };
+      const contentChanges = [{ text: "added;\n" }];
+      server.send({ method: "textDocument/didChange", params: { textDocument, contentChanges } });
+      assert.deepEqual(await server.quickFixes(file, "added", UNKNOWN_NAME), ['Add import from "./new"']);
     }),
   "UMD global fix in a file that is not open": (path) =>
     session(path, UMD_LIBRARY, async (server) => {
@@ -166,6 +182,14 @@ class Server {
   open(file: string) {
     const textDocument = { uri: `file://${file}`, languageId: "typescript", version: 1, text: this.#files[file] };
     this.send({ method: "textDocument/didOpen", params: { textDocument } });
+  }
+
+  writeAndNotify(files: readonly [string, string, number][]) {
+    const changes = files.map(([file, text, type]) => {
+      writeFileSync(join(this.#scratch, file), text);
+      return { uri: "file://" + file, type };
+    });
+    this.send({ method: "workspace/didChangeWatchedFiles", params: { changes } });
   }
 
   remove(file: string) {
