@@ -14,6 +14,9 @@ use tsrs_vfs::{FS, bundled, osvfs};
 mod poll;
 
 fn main() -> std::process::ExitCode {
+    // The one-thread rayon pool must exist before any other rayon use (tsrs_compiler::worker_pool): the walk of a
+    // project with many folders would start rayon's global pool on this thread.
+    tsrs_compiler::worker_pool();
     let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
     let cwd =
         std::env::var("PWD").ok().filter(|dir| dir.starts_with('/')).unwrap_or_else(|| "/".into());

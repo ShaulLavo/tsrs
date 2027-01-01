@@ -86,9 +86,7 @@ impl View {
             return (String::new(), ResultKind::None);
         }
 
-        // Go indexes the map; a missing cache is a nil *SyncMap whose Load and Store dereference nil.
-        let cache =
-            registry.specifier_cache.get(&self.importing_file_path).expect("nil specifier cache");
+        let cache = self.specifier_cache();
         if export.package_name.is_empty()
             && let Some(specifier) = cache.load(&export.path)
         {

@@ -1383,6 +1383,7 @@ name = "tsrs_lsp_wasi"
 version = "0.25.0"
 dependencies = [
  "rustix",
+ "tsrs_compiler",
  "tsrs_core",
  "tsrs_lsp",
  "tsrs_vfs",
