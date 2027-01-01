@@ -938,6 +938,35 @@ fn did_change_watched_files_change_config_file() {
     assert_eq!(semantic_diagnostics_count(program, "/home/projects/TS/p1/src/index.ts"), 1);
 }
 
+// Not a Go test: Go keeps serving the deleted file of a composite project from the old program and panics.
+#[test]
+fn did_change_watched_files_delete_requested_file_of_composite_project() {
+    const DELETED: &str = "/home/projects/TS/p1/src/x.ts";
+    let files: &[(&str, &str)] = &[
+        (
+            "/home/projects/TS/p1/tsconfig.json",
+            r#"{ "compilerOptions": { "noLib": true, "composite": true }, "include": ["src"] }"#,
+        ),
+        ("/home/projects/TS/p1/src/index.ts", "export const a = 1;"),
+        (DELETED, "export const x = 1;"),
+    ];
+    let (session, utils) = setup(files);
+    let program = ls_program(&session, DELETED);
+    assert!(program.get_source_file(DELETED).is_some());
+
+    utils.fs().remove(DELETED).unwrap();
+    watch_changed(&session, DELETED, lsproto::FileChangeType::DELETED);
+
+    let deleted = session.get_language_service(&ctx(), &uri(&format!("file://{DELETED}")));
+    assert!(deleted.is_err(), "a deleted file has no project");
+
+    utils.fs().write_file(DELETED, "export const x = 2;").unwrap();
+    watch_changed(&session, DELETED, lsproto::FileChangeType::CREATED);
+
+    let source_file = ls_program(&session, DELETED).get_source_file(DELETED).unwrap();
+    assert_eq!(source_file.text(), "export const x = 2;");
+}
+
 // session_test.go:757 TestSession/DidChangeWatchedFiles/delete explicitly included file
 #[test]
 fn did_change_watched_files_delete_explicitly_included_file() {

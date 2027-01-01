@@ -14,6 +14,7 @@ type Files = Record<string, string>;
 const SERVE = "--serve";
 const UNKNOWN_NAME = 2304;
 const UMD_GLOBAL_IN_MODULE = 2686;
+const FILE_DELETED = 3;
 // The directory walk reads this many folders itself and hands the rest to rayon.
 const INLINE_FOLDERS = 64;
 const PACKAGE: Files = {
@@ -32,6 +33,11 @@ const UMD_LIBRARY: Files = {
   "/p/tsconfig.json": "{}",
   "/p/lib.d.ts": "export declare const value: number;\nexport as namespace Lib;\n",
   "/p/use.ts": "Lib.value;\nexport {};\n",
+};
+const COMPOSITE_PROJECT: Files = {
+  "/p/tsconfig.json": '{"compilerOptions":{"composite":true}}',
+  "/p/a.ts": "export const first = 1;\n",
+  "/p/b.ts": "export const second = 2;\n",
 };
 
 async function serve(path: string, preopen: string) {
@@ -64,6 +70,18 @@ const CASES: Record<string, (path: string) => Promise<void>> = {
     session(path, UMD_LIBRARY, async (server) => {
       const fixes = await server.quickFixes("/p/use.ts", "Lib", UMD_GLOBAL_IN_MODULE);
       assert.deepEqual(fixes, ['Add import from "./lib"']);
+    }),
+  "request on a deleted file of a composite project": (path) =>
+    session(path, COMPOSITE_PROJECT, async (server) => {
+      const hover = (file: string) =>
+        server.request("textDocument/hover", {
+          textDocument: { uri: `file://${file}` },
+          position: { line: 0, character: "export const ".length },
+        });
+      assert.match((await hover("/p/b.ts")).contents.value, /const second/);
+      server.remove("/p/b.ts");
+      await assert.rejects(hover("/p/b.ts"), /no project found/);
+      assert.match((await hover("/p/a.ts")).contents.value, /const first/);
     }),
 };
 
@@ -109,12 +127,14 @@ class Server {
   readonly exited: Promise<number | null>;
   readonly #child;
   readonly #files: Files;
+  readonly #scratch: string;
   readonly #waiting = new Map<number, { resolve(result: any): void; reject(error: Error): void }>();
   #received = Buffer.alloc(0);
   #id = 0;
 
   constructor(path: string, scratch: string, files: Files) {
     this.#files = files;
+    this.#scratch = scratch;
     this.#child = spawn(process.execPath, ["--no-warnings", import.meta.filename, path, SERVE, scratch], {
       stdio: ["pipe", "pipe", "inherit"],
     });
@@ -146,6 +166,12 @@ class Server {
   open(file: string) {
     const textDocument = { uri: `file://${file}`, languageId: "typescript", version: 1, text: this.#files[file] };
     this.send({ method: "textDocument/didOpen", params: { textDocument } });
+  }
+
+  remove(file: string) {
+    rmSync(join(this.#scratch, file));
+    const changes = [{ uri: `file://${file}`, type: FILE_DELETED }];
+    this.send({ method: "workspace/didChangeWatchedFiles", params: { changes } });
   }
 
   // The titles of the fixes for an error on `name`, which starts the file.
