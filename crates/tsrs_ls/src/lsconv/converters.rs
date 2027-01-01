@@ -13,7 +13,7 @@ use tsrs_diagnostics::{self as diagnostics, Category};
 use tsrs_lsproto as lsproto;
 use tsrs_vfs::bundled;
 
-use super::LSPLineMap;
+use super::{LSPLineMap, compute_lsp_line_starts};
 use crate::spanmap::{self, Feature, Fidelity, SpanMap};
 
 pub type GetLineMap = dyn Fn(&str) -> Option<Arc<LSPLineMap>> + Send + Sync;
@@ -679,6 +679,13 @@ fn url_path_escape(s: &str) -> String {
 }
 
 impl Converters {
+    // tsrs-only: a file deleted from disk has no line map, but the program or config that still holds it can report
+    // positions in it until it is updated. Those positions belong to the text it holds. Go panics on the nil map.
+    fn line_map(&self, script: &dyn Script) -> Arc<LSPLineMap> {
+        (self.get_line_map)(script.file_name())
+            .unwrap_or_else(|| compute_lsp_line_starts(script.text()))
+    }
+
     // converters.go:366
     pub fn line_and_character_to_position(
         &self,
@@ -691,7 +698,7 @@ impl Converters {
             &[&"raw coordinate conversion requires a non-content-mapped script"],
         );
 
-        let line_map = (self.get_line_map)(script.file_name()).expect("nil line map");
+        let line_map = self.line_map(script);
 
         let line = line_and_character.line as usize;
         let character = line_and_character.character;
@@ -760,7 +767,7 @@ impl Converters {
             u32::try_from(script.text().len()).expect("source text exceeds u32 positions");
         let position = position.source_offset().unwrap_or(0).min(text_len);
 
-        let line_map = (self.get_line_map)(script.file_name()).expect("nil line map");
+        let line_map = self.line_map(script);
 
         let mut line: i64 = match line_map.line_starts.binary_search(&position) {
             Ok(i) => i as i64,

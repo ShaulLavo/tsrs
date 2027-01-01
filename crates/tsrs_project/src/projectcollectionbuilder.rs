@@ -1124,14 +1124,16 @@ impl ProjectCollectionBuilder {
                     }
 
                     // Load this child project since this is referenced
-                    let child_project_entry = self
-                        .find_or_create_project(
-                            child_config.config_name(),
-                            child_config.config_file.unwrap().source_file.get().path(),
-                            ProjectLoadKind::Create,
-                            logger,
-                        )
-                        .unwrap();
+                    let Some(child_project_entry) = self.find_or_create_project(
+                        child_config.config_name(),
+                        child_config.config_file.unwrap().source_file.get().path(),
+                        ProjectLoadKind::Create,
+                        logger,
+                    ) else {
+                        // tsrs-only: this request already deleted the child project because its config is gone, while
+                        // the program that references it is not updated yet. Go panics on the nil entry.
+                        continue;
+                    };
                     self.update_program(
                         &ProjectEntry::Configured(Arc::clone(&child_project_entry)),
                         logger,
