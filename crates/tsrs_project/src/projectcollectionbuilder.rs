@@ -953,8 +953,12 @@ impl ProjectCollectionBuilder {
     ) {
         let start_time = Instant::now();
         if self.default_projects_invalidated.get() {
-            self.ensure_configured_project_and_ancestors_for_file(file_name, path, logger);
+            let result =
+                self.ensure_configured_project_and_ancestors_for_file(file_name, path, logger);
             if !self.is_open_file(path) {
+                if result.project.is_none() {
+                    self.update_configured_projects_containing_file(path, logger);
+                }
                 return;
             }
         }
@@ -1002,6 +1006,9 @@ impl ProjectCollectionBuilder {
         } else {
             let result =
                 self.ensure_configured_project_and_ancestors_for_file(file_name, path, logger);
+            if result.project.is_none() {
+                self.update_configured_projects_containing_file(path, logger);
+            }
             if result.project.is_none() && !configured_projects_only {
                 // No configured project found for this closed file.
                 // Add it to the inferred project so language service requests can be served.
@@ -1016,6 +1023,19 @@ impl ProjectCollectionBuilder {
                 start_time.elapsed()
             ));
         }
+    }
+
+    // tsrs-only: the search for a closed file's project skips a composite project whose config no longer lists the
+    // file, without updating the project. Its old program can still contain the file: a deleted one would then be
+    // served from that program although its text is gone. Go panics there ("nil line map" here).
+    fn update_configured_projects_containing_file(&self, path: &Path, logger: &LogTree) {
+        self.configured_projects.range(|entry| {
+            let entry = ProjectEntry::Configured(Arc::clone(entry));
+            if self.value_of(&entry).value().is_some_and(|project| project.contains_file(path)) {
+                self.update_program(&entry, logger);
+            }
+            true
+        });
     }
 
     // projectcollectionbuilder.go:707
