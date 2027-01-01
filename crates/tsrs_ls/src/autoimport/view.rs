@@ -16,7 +16,7 @@ use tsrs_scanner as scanner;
 
 use super::export::{Export, ExportID, ModuleID};
 use super::fix::{ExistingImport, Fix};
-use super::registry::{ProjectID, Registry, RegistryBucket};
+use super::registry::{ProjectID, Registry, RegistryBucket, SpecifierCache};
 use super::util::add_package_json_dependencies;
 use crate::lsutil;
 
@@ -38,6 +38,8 @@ pub struct View {
     pub(crate) should_use_uri_style_node_core_modules: Tristate,
     existing_imports: OnceCell<Rc<FxHashMap<ModuleID, Vec<ExistingImport>>>>,
     should_use_require_for_fixes: OnceCell<bool>,
+    // tsrs-only: see `specifier_cache()`.
+    specifier_cache: OnceCell<SpecifierCache>,
 }
 
 // view.go:37
@@ -72,6 +74,7 @@ pub fn new_view(
         allowed_endings: OnceCell::new(),
         existing_imports: OnceCell::new(),
         should_use_require_for_fixes: OnceCell::new(),
+        specifier_cache: OnceCell::new(),
     }
 }
 
@@ -91,6 +94,15 @@ impl View {
     pub(crate) fn registry(&self) -> &Registry {
         // Go dereferences the registry pointer; a view without a registry is never searched.
         self.registry.as_deref().expect("nil registry")
+    }
+
+    // tsrs-only: the registry keeps specifier caches for the open files and the last file auto imports were prepared
+    // for. Another file that is not open gets one for this request; Go dereferences the missing map entry and panics.
+    pub(crate) fn specifier_cache(&self) -> &SpecifierCache {
+        self.specifier_cache.get_or_init(|| {
+            let cache = self.registry().specifier_cache.get(&self.importing_file_path);
+            cache.cloned().unwrap_or_default()
+        })
     }
 
     // view.go:60

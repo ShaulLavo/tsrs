@@ -131,6 +131,7 @@ jobs:
         run: |
           node build.ts --out dist/tsrs-lsp.wasm
           timeout 60s node test/wasi-smoke.ts dist/tsrs-lsp.wasm
+          timeout 60s node test/wasi-session.ts dist/tsrs-lsp.wasm
           cd dist
           sha256sum -c tsrs-lsp.wasm.sha256
 
